@@ -1,20 +1,23 @@
 /* Northwind Service Desk – worker (agent) GUI.
- * Plain browser JS. Uses the global Desk (store.js) and Desk.catalog (catalog.js).
+ * Plain browser JS. Uses the global Desk (store.js), Desk.catalog (catalog.js) and Desk.importer / Desk.csv (import.js).
  * Every piece of user-provided text goes through E() (Desk.escape) before it reaches innerHTML.
  * Interaction uses event delegation on data-action / data-change / data-input attributes.
- * Layout follows a ServiceNow-style agent console: application navigator, list pages, form pages, activity streams.
  * Routes (hash):  #/dashboard · #/tickets/<queue> · #/team/<team> · #/mail/queue/<queue> · #/mail/mine|open|processed
- *                 #/ticket/<id> · #/email/<id> · #/customers · #/customer/<id> · #/sla · #/reports
+ *                 #/ticket/<id> · #/email/<id> · #/customers · #/customer/<id> · #/contacts · #/tenants · #/subscriptions
+ *                 #/import · #/sla · #/reports
+ * Colours: content colours come from tokens only (dark content mode, accent and density are user settings).
  */
 (function () {
   'use strict';
 
   var Desk = window.Desk;
   var SEV = ['A', 'B', 'C', 'D'];
+  var DAY_MS = 86400000;
   var RANK = { breached: 0, warning: 1, ok: 2, paused: 3, met: 4 };
   var STATE_LABEL = { breached: 'Breached', warning: 'At risk', ok: 'On track', paused: 'Paused', met: 'Met' };
   var STATUS_CLS = { 'New': 'brand', 'Open': 'info', 'Waiting on customer': 'warn', 'Waiting on Microsoft': '', 'Resolved': 'ok', 'Closed': '' };
   var EMAIL_CLS = { 'New': 'brand', 'In progress': 'info', 'Converted': 'ok', 'Linked': 'ok', 'Closed': '' };
+  var SUB_CLS = { 'Active': 'ok', 'Suspended': 'warn', 'Expired': 'bad', 'Deleted': 'bad', 'Pending': '' };
   var DAYN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   var QUEUES = [
     ['mine', 'Assigned to me'], ['unassigned', 'Unassigned'], ['open', 'All open'],
@@ -29,8 +32,20 @@
     ['id', 'Number'], ['', ''], ['received', 'Received'], ['from', 'From'], ['customer', 'Customer'], ['', 'Authorized'],
     ['subject', 'Subject'], ['queue', 'Queue'], ['', 'Suggested'], ['status', 'State'], ['assignee', 'Assigned to']
   ];
+  var CUST_COLS = [
+    ['number', 'Number'], ['name', 'Company'], ['plan', 'Plan'], ['country', 'Country'], ['am', 'Account manager'],
+    ['tenants', 'Tenants'], ['contacts', 'Contacts'], ['subs', 'Subscriptions'], ['open', 'Open tickets'], ['active', 'Active']
+  ];
+  var CONTACT_COLS = [['name', 'Name'], ['customer', 'Customer'], ['email', 'Email'], ['phone', 'Phone'], ['role', 'Role'], ['auth', 'Authorized'], ['active', 'Active']];
+  var TENANT_COLS = [['name', 'Tenant name'], ['customer', 'Customer'], ['tenantId', 'Tenant ID'], ['primaryDomain', 'Primary domain'], ['relationship', 'Relationship'], ['subs', 'Subscriptions']];
+  var SUB_COLS = [['customer', 'Customer'], ['tenant', 'Tenant'], ['offer', 'Product / offer'], ['sku', 'SKU'], ['quantity', 'Quantity'], ['status', 'Status'],
+    ['billing', 'Billing cycle'], ['renewal', 'Renewal'], ['auto', 'Auto-renew']];
   var TICKET_SEARCH = [['any', 'Any field'], ['id', 'Number'], ['title', 'Short description'], ['customer', 'Customer'], ['product', 'Product'], ['assignee', 'Assigned to']];
   var MAIL_SEARCH = [['any', 'Any field'], ['id', 'Number'], ['from', 'From'], ['subject', 'Subject'], ['customer', 'Customer']];
+  var CUST_SEARCH = [['any', 'Any field'], ['number', 'Number'], ['name', 'Company'], ['country', 'Country']];
+  var CONTACT_SEARCH = [['any', 'Any field'], ['name', 'Name'], ['email', 'Email'], ['customer', 'Customer']];
+  var TENANT_SEARCH = [['any', 'Any field'], ['name', 'Tenant name'], ['tenantId', 'Tenant ID'], ['domain', 'Domain'], ['customer', 'Customer']];
+  var SUB_SEARCH = [['any', 'Any field'], ['offer', 'Product / offer'], ['sku', 'SKU'], ['tenant', 'Tenant'], ['customer', 'Customer']];
   var MS_OPTIONS = [['open', 'State: Open'], ['processed', 'State: Processed'], ['all', 'State: All']];
   var CANNED = [
     ['Investigating', 'Thanks for your patience. We are investigating this and will update you shortly.'],
@@ -53,6 +68,13 @@
       subject: 'RE: [CS-10007] Inbound mail from external senders delayed by 2+ hours',
       body: 'Hello,\n\nattached are the two message IDs from the external lab. The delay is still there this morning.\n\nBen' }
   ];
+  /* Partner Center customer export, for demoing the import without a file */
+  var PARTNER_SAMPLE = [
+    'Microsoft ID,Company name,Primary domain name,Relationship,Tags',
+    '7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70,Tailspin Toys Ltd,tailspintoys.example,Cloud Reseller,',
+    '8a4d3b21-6c7e-4f90-8b12-3c4d5e6f7a81,"Wingtip Travel, Inc.",wingtiptravel.example,Cloud Reseller,priority',
+    '00001a1b-7c2d-4e3f-9a10-5b6c7d8e9f01,Alpenblick Logistik GmbH,alpenblick.example,Cloud Reseller,'
+  ].join('\n');
 
   var view = document.getElementById('view');
   var navEl = document.getElementById('nav');
@@ -65,24 +87,30 @@
 
   var state = {
     agentId: null,
-    routeKey: '',        // changes when the user moves to another list / record: resets list search and filters
-    lastList: '',       // canonical href of the last list or module page (highlighted in the navigator)
+    routeKey: '',        // changes when the user moves to another list / record: resets search, filters, drafts
+    lastList: '',        // canonical href of the last list or module page (highlighted in the navigator)
     navFilter: '',
-    collapsed: {},      // navigator groups the user collapsed
+    collapsed: {},       // navigator groups the user collapsed
     filters: { sev: '', customer: '', team: '', category: '' },
     sort: { key: 'sla', dir: 1 },
     msort: { key: 'received', dir: -1 },   // newest first
+    gsort: { customers: { key: 'number', dir: 1 }, contacts: { key: 'name', dir: 1 }, tenants: { key: 'name', dir: 1 }, subs: { key: 'offer', dir: 1 } },
+    gfilter: { customer: '', auth: '', status: '' },
     ls: { col: 'any', q: '' },              // "search this list"
     mstate: 'open',                         // State filter on queue / mine email lists
     relTab: 'emails',
+    custTab: 'contacts',
+    cdraft: null,         // customer record form (edited in place, saved with Update)
+    sd: freshSd(),        // service-level settings drafts (kept across live re-renders)
     composer: { tid: null, text: '', internal: false, waiting: false },
-    nc: null,            // new-ticket modal form
-    cm: null,            // contact modal form
-    mdl: null,           // generic mailbox modals { kind, id, d, error }
+    imp: null,            // import wizard
+    nc: null,             // new-ticket modal form
+    cm: null,             // contact modal form
+    mdl: null,            // generic modals { kind, id, d, error }
     modalOpen: false,
     pendingRender: false,
     suppressToasts: false,
-    prev: null           // snapshot used to detect changes made in other tabs
+    prev: null            // snapshot used to detect changes made in other tabs
   };
 
   /* ---------- small helpers ---------- */
@@ -97,7 +125,7 @@
   function agentActor() { return { type: 'agent', id: state.agentId }; }
   function agentName(id) { var a = id ? Desk.agent(id) : null; return a ? a.name : 'Unassigned'; }
   function custName(id) { var c = Desk.customer(id); return c ? c.name : '–'; }
-  function custPlan(id) { var c = Desk.customer(id); return c ? c.plan : 'Standard'; }
+  function custPlan(id) { var c = Desk.customer(id); return c ? c.plan : Desk.settings().defaultPlan; }
   function catList() { return (Desk.catalog && Desk.catalog.categories()) || []; }
   function catName(id) { var c = id && Desk.catalog ? Desk.catalog.category(id) : null; return c ? c.name : ''; }
   function prodList(cid) { return cid && Desk.catalog ? (Desk.catalog.products(cid) || []) : []; }
@@ -116,6 +144,8 @@
     if (v === false) return '<span class="badge warn">Not authorized</span>';
     return '<span class="badge">Unknown</span>';
   }
+  function yesNo(v) { return v ? 'Yes' : 'No'; }
+  function subBadge(s) { return '<span class="badge ' + (SUB_CLS[s] || '') + '">' + E(s) + '</span>'; }
   function teamHref(t) { return '#/team/' + enc(t); }
   function mailHref(kind, name) { return kind === 'queue' ? '#/mail/queue/' + enc(name) : '#/mail/' + kind; }
   function cbCell() { return '<td class="cb"><input type="checkbox" aria-label="Select row"></td>'; }
@@ -128,7 +158,6 @@
   function fRow(label, control, cls) {
     return '<div class="fr' + (cls ? ' ' + cls : '') + '"><span class="fl">' + E(label) + '</span><div class="fc">' + control + '</div></div>';
   }
-
   function options(pairs, cur) {
     var c = cur == null ? '' : String(cur);
     return pairs.map(function (p) {
@@ -146,6 +175,56 @@
   }
   function pageHead(title, extra) {
     return '<div class="form-h"><h1>' + E(title) + '</h1>' + (extra || '') + '</div>';
+  }
+  function dayDiff(iso) {
+    var d = new Date(iso + 'T00:00:00'), t = new Date(); t.setHours(0, 0, 0, 0);
+    return Math.round((d - t) / DAY_MS);
+  }
+  /** Renewal date, with the expired / renews-soon highlight for active subscriptions. */
+  function renewalCell(x) {
+    if (!x.renewalDate) return '<span class="muted">–</span>';
+    var days = dayDiff(x.renewalDate), badge = '';
+    if (x.status === 'Active' && days < 0) badge = ' <span class="badge bad">expired</span>';
+    else if (x.status === 'Active' && days <= 60) badge = ' <span class="badge warn">renews in ' + days + ' days</span>';
+    return '<span class="nowrap">' + E(x.renewalDate) + '</span>' + badge;
+  }
+  /** Small info line under a customer reference: active subscriptions and tenants. */
+  function custInfo(c) {
+    var subs = Desk.subscriptionsOf(c.id).filter(function (x) { return x.status === 'Active'; }).length;
+    var tn = Desk.tenantsOf(c.id).length;
+    return '<div class="small muted">' + subs + ' active subscription' + (subs === 1 ? '' : 's') + ' · ' + tn + ' tenant' + (tn === 1 ? '' : 's') +
+      ' · <a href="#/customer/' + E(c.id) + '">Customer record</a></div>';
+  }
+  function nextNumber() {
+    var max = 1000;
+    Desk.db().customers.forEach(function (c) { var m = /(\d+)$/.exec(c.number || ''); if (m) max = Math.max(max, +m[1]); });
+    return 'K-' + (max + 1);
+  }
+  /** Copy text: clipboard API inside the click handler; falls back to selecting the text when the browser blocks it. */
+  function copyText(text, ta) {
+    var fallback = function () {
+      try { if (ta) { ta.focus(); ta.select(); } } catch (e) { /* not selectable */ }
+      toast('Copy is blocked here – the text is selected, press Ctrl+C / ⌘C');
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { toast('Copied to clipboard'); }, fallback);
+      } else fallback();
+    } catch (e) { fallback(); }
+  }
+  /** Download a text file; falls back to a message when the embedded viewer blocks downloads. */
+  function downloadText(name, text) {
+    try {
+      var blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+      toast('Downloading ' + name);
+    } catch (e) {
+      toast('Download is blocked in this view – use Copy instead');
+    }
   }
 
   /* ---------- SLA helpers ---------- */
@@ -193,18 +272,25 @@
       case 'tickets': return { name: 'tickets', sub: parts[1] || 'mine' };
       case 'ticket': case 'customer': case 'email': case 'team': return { name: name, id: parts[1] || '' };
       case 'mail': return { name: 'mail', sub: parts[1] || 'open', id: parts[2] || '' };
-      case 'customers': case 'sla': case 'reports': case 'dashboard': return { name: name };
+      case 'customers': case 'contacts': case 'tenants': case 'subscriptions': case 'import':
+      case 'sla': case 'reports': case 'dashboard': return { name: name };
+      case 'settings': return { name: 'settings', sub: parts[1] === 'log' ? 'log' : 'sla' };
       default: return { name: 'dashboard' };
     }
   }
-  /** Canonical navigator href of a route; record pages return the last list instead. */
+  /** Canonical navigator href of a route; record pages return '' (the last list stays highlighted). */
   function canonHref(r) {
     switch (r.name) {
       case 'tickets': return '#/tickets/' + r.sub;
       case 'team': return teamHref(r.id);
       case 'mail': return mailHref(r.sub, r.id);
       case 'customers': case 'customer': return '#/customers';
+      case 'contacts': return '#/contacts';
+      case 'tenants': return '#/tenants';
+      case 'subscriptions': return '#/subscriptions';
+      case 'import': return '#/import';
       case 'sla': return '#/sla';
+      case 'settings': return '#/settings/' + r.sub;
       case 'reports': return '#/reports';
       case 'dashboard': return '#/dashboard';
       default: return '';
@@ -219,7 +305,12 @@
       case 'email': return renderEmail(r.id);
       case 'customers': return renderCustomers();
       case 'customer': return renderCustomer(r.id);
+      case 'contacts': return renderContacts();
+      case 'tenants': return renderTenants();
+      case 'subscriptions': return renderSubs();
+      case 'import': return renderImport();
       case 'sla': return renderSla();
+      case 'settings': return r.sub === 'log' ? renderChangeLog() : renderSettings();
       case 'reports': return renderReports();
       default: return renderDashboard();
     }
@@ -233,10 +324,11 @@
   }
   function restoreFocus(k) {
     if (!k) return;
-    var el = view.querySelector('[data-keep="' + k.key + '"]');
+    var all = view.querySelectorAll('[data-keep]'), el = null;
+    for (var i = 0; i < all.length; i++) { if (all[i].getAttribute('data-keep') === k.key) { el = all[i]; break; } }
     if (!el) return;
     el.focus();
-    try { if (k.start != null) el.setSelectionRange(k.start, k.end); } catch (e) { /* select and radio elements */ }
+    try { if (k.start != null) el.setSelectionRange(k.start, k.end); } catch (e) { /* select, radio and file elements */ }
   }
   function render() {
     if (state.modalOpen) { state.pendingRender = true; return; }
@@ -254,7 +346,11 @@
       state.routeKey = key;
       state.ls = { col: 'any', q: '' };
       state.filters = { sev: '', customer: '', team: '', category: '' };
+      state.gfilter = { customer: '', auth: '', status: '' };
       state.mstate = 'open';
+      state.cdraft = null;
+      state.custTab = 'contacts';
+      if (r.name !== 'settings') state.sd = freshSd();
     }
     var canon = canonHref(r);
     if (canon) state.lastList = canon;
@@ -291,9 +387,19 @@
         { label: 'Sales queue', href: mailHref('queue', 'Sales'), count: emOpen(function (e) { return e.queue === 'Sales'; }) },
         { label: 'Account Management queue', href: mailHref('queue', 'Account Management'), count: emOpen(function (e) { return e.queue === 'Account Management'; }) }
       ] },
-      { id: 'cust', title: 'Customers', items: [{ label: 'Customers', href: '#/customers', count: db.customers.length }] },
-      { id: 'sla', title: 'Service Levels', items: [{ label: 'SLA policies', href: '#/sla' }] },
-      { id: 'rep', title: 'Reports', items: [{ label: 'Overview', href: '#/reports' }] }
+      { id: 'cust', title: 'Customer Administration', items: [
+        { label: 'Customers', href: '#/customers', count: db.customers.length },
+        { label: 'Contacts', href: '#/contacts', count: db.contacts.length },
+        { label: 'Tenants', href: '#/tenants', count: db.tenants.length },
+        { label: 'Subscriptions', href: '#/subscriptions', count: db.subscriptions.length },
+        { label: 'Import data', href: '#/import' }
+      ] },
+      { id: 'sla', title: 'Service Levels', items: [{ label: 'SLA overview', href: '#/sla' }] },
+      { id: 'rep', title: 'Reports', items: [{ label: 'Overview', href: '#/reports' }] },
+      { id: 'settings', title: 'System Settings', items: [
+        { label: 'Service levels', href: '#/settings/sla' },
+        { label: 'Change log', href: '#/settings/log', count: db.settingsLog ? db.settingsLog.length : null }
+      ] }
     ];
   }
   function renderNav() {
@@ -319,15 +425,15 @@
   }
 
   /* ---------- shared list layout (ServiceNow-like list header, breadcrumb and footer) ---------- */
-  function thead(cols, st, action) {
+  function thead(cols, st, action, kind) {
     return '<tr><th class="cb"></th>' + cols.map(function (c) {
       if (!c[0]) return '<th>' + E(c[1]) + '</th>';
       var on = st.key === c[0], arrow = on ? (st.dir > 0 ? ' ▲' : ' ▼') : '';
-      return '<th class="sortable' + (on ? ' sorted' : '') + '" data-action="' + action + '" data-key="' + E(c[0]) + '" aria-sort="' +
-        (on ? (st.dir > 0 ? 'ascending' : 'descending') : 'none') + '">' + E(c[1]) + arrow + '</th>';
+      return '<th class="sortable' + (on ? ' sorted' : '') + '" data-action="' + action + '" data-key="' + E(c[0]) + '"' +
+        (kind ? ' data-kind="' + E(kind) + '"' : '') + ' aria-sort="' + (on ? (st.dir > 0 ? 'ascending' : 'descending') : 'none') + '">' + E(c[1]) + arrow + '</th>';
     }).join('') + '</tr>';
   }
-  function sortLabel(cols, st, slaName) {
+  function sortLabel(cols, st) {
     if (st.key === 'sla') return 'SLA urgency';
     var c = cols.filter(function (x) { return x[0] === st.key; })[0];
     return (c ? c[1] : st.key) + (st.dir > 0 ? ' ▲' : ' ▼');
@@ -358,6 +464,15 @@
     var v = texts[state.ls.col];
     if (v == null) v = texts.any;
     return String(v || '').toLowerCase().indexOf(q) !== -1;
+  }
+  function sortItems(list, valOf, dir, idOf) {
+    return list.map(function (x) { return { x: x, v: valOf(x) }; })
+      .sort(function (a, b) {
+        if (a.v < b.v) return -dir;
+        if (a.v > b.v) return dir;
+        return idOf(a.x) < idOf(b.x) ? -1 : 1;
+      })
+      .map(function (o) { return o.x; });
   }
 
   /* ---------- dashboard ---------- */
@@ -400,7 +515,7 @@
       ['SLA breached', k.breached, k.breached ? 'bad' : '', '#/tickets/open'],
       ['SLA at risk', k.risk, k.risk ? 'warn' : '', '#/tickets/open'],
       ['Waiting on customer', k.waiting, '', '#/tickets/waiting-customer'],
-      ['My open tickets', k.mine, '', '#/tickets/mine'],
+      ['My open tickets', k.mine, 'info', '#/tickets/mine'],
       ['Unread emails in Service Desk queue', unreadSD, unreadSD ? 'warn' : '', mailHref('queue', 'Service Desk')],
       ['Emails assigned to me', myEm, '', '#/mail/mine']
     ];
@@ -430,7 +545,7 @@
     var newestCard = '<div class="card"><div class="card-h"><h3>Newest emails</h3><span class="spacer"></span>' +
       '<a class="small" href="#/mail/open">All open emails</a></div>' +
       (newest.length ? '<ul class="mini-list">' + newest.map(function (e) {
-        return '<li class="mini-row click" data-action="go" data-href="#/email/' + E(e.id) + '" tabindex="0">' +
+        return '<li class="mini-row" data-action="go" data-href="#/email/' + E(e.id) + '" tabindex="0">' +
           '<div class="row"><span class="strong ell">' + E(e.from.name) + '</span><span class="spacer"></span>' +
           '<span class="small muted nowrap">' + E(Desk.fmtAgo(e.receivedAt)) + '</span></div>' +
           '<div class="ell">' + E(e.subject) + '</div>' +
@@ -442,7 +557,7 @@
       '<div class="dash-grid">' + attentionCard + '<div class="stack">' + sevCard + newestCard + '</div></div>';
   }
 
-  /* ---------- tickets: queues, lists ---------- */
+  /* ---------- tickets: queues and lists ---------- */
   function queuePred(q, t) {
     var open = isOpen(t);
     switch (q) {
@@ -471,15 +586,6 @@
     return { any: [t.id, t.title, custName(t.customerId), t.product, agentName(t.assigneeId)].join(' '), id: t.id, title: t.title,
       customer: custName(t.customerId), product: t.product, assignee: agentName(t.assigneeId) };
   }
-  function sortItems(list, valOf, dir, idOf) {
-    return list.map(function (x) { return { x: x, v: valOf(x) }; })
-      .sort(function (a, b) {
-        if (a.v < b.v) return -dir;
-        if (a.v > b.v) return dir;
-        return idOf(a.x) < idOf(b.x) ? -1 : 1;
-      })
-      .map(function (o) { return o.x; });
-  }
   function ticketSortVal(t, k, n) {
     var s;
     switch (k) {
@@ -506,7 +612,7 @@
     return '<tr class="click' + (t.unreadAgent > 0 ? ' unread' : '') + '" data-action="go" data-href="#/ticket/' + E(t.id) + '">' + cbCell() +
       '<td class="rec"><a href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a>' + (t.unreadAgent > 0 ? ' <span class="count" title="Unread customer replies">' + t.unreadAgent + '</span>' : '') + '</td>' +
       '<td>' + prioCell(t.severity) + '</td>' +
-      '<td><div class="ell">' + E(t.title) + '</div><div class="small muted">' + E(custName(t.customerId)) + '</div></td>' +
+      '<td><div class="ell">' + E(t.title) + '</div><div class="small muted ell">' + E(custName(t.customerId)) + '</div></td>' +
       '<td class="small">' + E(t.product || '–') + '</td>' +
       '<td class="nowrap">' + E(t.status) + '</td>' +
       '<td>' + assigneeCell(t.assigneeId) + '</td>' +
@@ -541,27 +647,20 @@
     parts.push('Sorted by ' + sortLabel(TCOLS, state.sort));
     return parts;
   }
-  function ticketTable(list, fixedTeam, total) {
-    var n = now();
-    return {
-      shown: list.length, total: total,
-      head: thead(TCOLS, state.sort, 'sort'),
-      body: list.map(function (t) { return ticketRow(t, n); }).join(''),
-      colspan: TCOLS.length + 1
-    };
+  function clearFiltersBtn() {
+    return anyFilter() ? '<button class="btn sm ghost" data-action="clear-filters">Clear filters</button>' : '';
   }
   function renderTickets(sub) {
     var q = QUEUES.filter(function (x) { return x[0] === sub; })[0] ? sub : 'mine';
     var label = QUEUES.filter(function (x) { return x[0] === q; })[0][1];
     var db = Desk.db(), base = db.tickets.filter(function (t) { return queuePred(q, t); });
     var list = sortTickets(base.filter(function (t) { return passFilters(t) && lsMatch(ticketText(t)); }), now());
-    var tb = ticketTable(list, null, base.length);
+    var n = now();
     return listShell({
-      title: 'Tickets – ' + label, shown: tb.shown, total: tb.total, search: TICKET_SEARCH,
-      filters: ticketFilterBar(null),
-      actions: anyFilter() ? '<button class="btn sm ghost" data-action="clear-filters">Clear filters</button>' : '',
+      title: 'Tickets – ' + label, shown: list.length, total: base.length, search: TICKET_SEARCH,
+      filters: ticketFilterBar(null), actions: clearFiltersBtn(),
       crumb: ticketCrumb(['All'].concat(queueCrumb(q))),
-      head: tb.head, body: tb.body, colspan: tb.colspan
+      head: thead(TCOLS, state.sort, 'sort'), body: list.map(function (t) { return ticketRow(t, n); }).join(''), colspan: TCOLS.length + 1
     });
   }
 
@@ -570,22 +669,18 @@
     var db = Desk.db(), n = now();
     var tickets = db.tickets.filter(function (t) { return t.team === team && isOpen(t); });
     var list = sortTickets(tickets.filter(function (t) { return passFilters(t, true) && lsMatch(ticketText(t)); }), n);
-    var tb = ticketTable(list, team, tickets.length);
-    var emails = sortItems(db.emails.filter(function (e) { return e.queue === team && isEOpen(e); }),
-      function (e) { return mailSortVal(e, state.msort.key); }, state.msort.dir, function (e) { return e.id; });
-    var ebody = emails.map(emailRow).join('');
+    var emails = sortEmails(db.emails.filter(function (e) { return e.queue === team && isEOpen(e); }));
     return '<div class="stack">' +
       listShell({
-        title: 'Team queue – ' + team, shown: tb.shown, total: tb.total, search: TICKET_SEARCH,
-        filters: ticketFilterBar(team),
-        actions: anyFilter() ? '<button class="btn sm ghost" data-action="clear-filters">Clear filters</button>' : '',
+        title: 'Team queue – ' + team, shown: list.length, total: tickets.length, search: TICKET_SEARCH,
+        filters: ticketFilterBar(team), actions: clearFiltersBtn(),
         crumb: ticketCrumb(['All', 'Team = ' + team, 'State is open']),
-        head: tb.head, body: tb.body, colspan: tb.colspan
+        head: thead(TCOLS, state.sort, 'sort'), body: list.map(function (t) { return ticketRow(t, n); }).join(''), colspan: TCOLS.length + 1
       }) +
       listShell({
         title: 'Open emails – ' + team + ' queue', shown: emails.length, total: emails.length, search: null, filters: '', actions: '',
         crumb: ['Queue = ' + team, 'State is New or In progress', 'Sorted by ' + sortLabel(MCOLS, state.msort)],
-        head: thead(MCOLS, state.msort, 'msort'), body: ebody, colspan: MCOLS.length + 1
+        head: thead(MCOLS, state.msort, 'msort'), body: emails.map(emailRow).join(''), colspan: MCOLS.length + 1
       }) +
       '</div>';
   }
@@ -658,7 +753,7 @@
     });
   }
 
-  /* ---------- ticket detail (form layout) ---------- */
+  /* ---------- ticket record (form layout) ---------- */
   function eventHtml(h) {
     return '<div class="event"><span class="ev-type">Field changes</span> · ' + E(Desk.fmtDate(h.at)) + ' · ' + E(h.text) + '</div>';
   }
@@ -696,7 +791,6 @@
     var mine = t.assigneeId === state.agentId;
     var back = state.lastList || '#/tickets/mine';
 
-    /* header bar: back chevron, title, actions */
     var header = '<div class="form-h"><a class="chev" href="' + E(back) + '" title="Back to list" aria-label="Back to list">‹</a>' +
       '<h1>Ticket ' + E(t.id) + '</h1>' + statusBadge(t.status) + sevChip(t.severity) +
       '<span class="spacer"></span><div class="form-acts">' +
@@ -704,7 +798,6 @@
       (isOpen(t) ? btn('Resolve', 'ticket-resolve', t.id) : btn('Reopen', 'ticket-reopen', t.id)) +
       btn('Update', 'ticket-update', t.id, 'primary') + '</div></div>';
 
-    /* ticket information: two columns, labels right-aligned to the left of each control */
     var pairsSev = SEV.map(function (x) { return [x, x + ' – ' + Desk.SEVERITIES[x].label]; });
     var pairsAssignee = [['', 'Unassigned']].concat(Desk.db().agents.map(function (a) { return [a.id, a.name]; }));
     var pairsCat = [['', '– Select –']].concat(catList().map(function (x) { return [x.id, x.name]; }));
@@ -715,7 +808,7 @@
       ? '<span class="ro">' + E(contact.name) + (contact.role ? ' <span class="muted">· ' + E(contact.role) + '</span>' : '') + '</span> ' + authBadge(!!contact.authorized)
       : ro('–');
     var left = fRow('Number', ro(t.id, 'mono')) +
-      fRow('Customer', cust ? ref('#/customer/' + cust.id, cust.name) + ' ' + planBadge(cust.plan) : ro('–')) +
+      fRow('Customer', cust ? ref('#/customer/' + cust.id, cust.name) + ' ' + planBadge(cust.plan) + custInfo(cust) : ro('–')) +
       fRow('Requested by', reqBy) +
       fRow('Case type', propSelect('caseType', Desk.CASE_TYPES.map(function (x) { return [x, x]; }), t.caseType, t)) +
       fRow('Category', propSelect('categoryId', pairsCat, t.categoryId, t)) +
@@ -737,7 +830,6 @@
       '<div class="form-cols"><div class="fcol">' + left + '</div><div class="fcol">' + right + '</div></div>' +
       '<div class="form-full">' + full + '</div></section>';
 
-    /* service levels: both clocks side by side */
     var covTxt = tg.cov === '24x7' ? '24x7, around the clock'
       : 'Business hours, Mon–Fri ' + pad(Desk.BUSINESS.startHour) + ':00–' + pad(Desk.BUSINESS.endHour) + ':00';
     var sla = '<section class="form-sec"><div class="form-sec-h"><h3>Service levels</h3><span class="spacer"></span>' +
@@ -745,7 +837,6 @@
       '<div class="sla-strip">' + clockBlock('First response', s.response, tg.response) + clockBlock('Resolution', s.resolution, tg.resolution) + '</div>' +
       (paused ? '<div class="card-b"><div class="notice">Resolution clock paused while waiting on the customer.</div></div>' : '') + '</section>';
 
-    /* activity: composer on top, stream newest first */
     var internal = c.internal;
     var composer = '<div class="composer' + (internal ? ' is-internal' : '') + '">' +
       '<div class="comp-modes" role="radiogroup" aria-label="Entry type">' +
@@ -772,21 +863,20 @@
     var thread = items.map(function (it) { return it.h ? eventHtml(it.h) : msgHtml(it.m); }).join('') ||
       '<div class="muted small">No activity yet.</div>';
     var activity = '<section class="form-sec"><div class="form-sec-h"><h3>Activity</h3><span class="spacer"></span>' +
-      '<span class="small muted">' + t.messages.length + ' messages · ' + t.history.length + ' events</span></div>' +
+      '<span class="small muted">' + t.messages.length + ' messages · ' + t.history.length + ' events, newest first</span></div>' +
       '<div class="card-b stack-sm">' + composer + '</div>' +
       '<div class="thread-scroll"><div class="thread">' + thread + '</div></div></section>';
 
-    /* related lists */
     var relEmails = Desk.db().emails.filter(function (e) { return e.ticketId === t.id; });
     var relOthers = Desk.ticketsOf(t.customerId).filter(function (x) { return x.id !== t.id; }).sort(function (a, b) { return b.updatedAt - a.updatedAt; });
     var tab = state.relTab === 'others' ? 'others' : 'emails';
     var relBody = tab === 'emails'
-      ? (relEmails.length ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Number</th><th>Received</th><th>From</th><th>Subject</th><th>State</th></tr></thead><tbody>' +
+      ? (relEmails.length ? '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Number</th><th>Received</th><th>From</th><th>Subject</th><th>State</th></tr></thead><tbody>' +
           relEmails.map(function (e) {
             return '<tr class="click' + (e.unread ? ' unread' : '') + '" data-action="go" data-href="#/email/' + E(e.id) + '"><td class="rec"><a href="#/email/' + E(e.id) + '">' + E(e.id) + '</a></td>' +
               '<td class="nowrap">' + E(Desk.fmtDate(e.receivedAt)) + '</td><td>' + E(e.from.name) + '</td><td>' + E(e.subject) + '</td><td>' + E(e.status) + '</td></tr>';
           }).join('') + '</tbody></table></div>' : '<div class="empty">No emails are linked to this ticket.</div>')
-      : (relOthers.length ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Number</th><th>Priority</th><th>Short description</th><th>State</th><th>Assigned to</th><th>Updated</th></tr></thead><tbody>' +
+      : (relOthers.length ? '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Number</th><th>Priority</th><th>Short description</th><th>State</th><th>Assigned to</th><th>Updated</th></tr></thead><tbody>' +
           relOthers.map(function (x) {
             return '<tr class="click" data-action="go" data-href="#/ticket/' + E(x.id) + '"><td class="rec"><a href="#/ticket/' + E(x.id) + '">' + E(x.id) + '</a></td>' +
               '<td>' + prioCell(x.severity) + '</td><td>' + E(x.title) + '</td><td>' + E(x.status) + '</td><td>' + assigneeCell(x.assigneeId) + '</td>' +
@@ -831,7 +921,6 @@
       '<h1>Email ' + E(e.id) + '</h1><span class="badge ' + (EMAIL_CLS[e.status] || '') + '">' + E(e.status) + '</span>' +
       '<span class="spacer"></span><div class="form-acts">' + acts + '</div></div>';
 
-    /* notices */
     var authNames = cust ? Desk.contactsOf(cust.id).filter(function (c) { return c.authorized; }).map(function (c) { return c.name; }).join(', ') : '';
     var notices = '';
     if (e.authorized === false && cust) {
@@ -851,7 +940,6 @@
         '<button class="btn sm" data-action="em-route-now" data-id="' + E(e.id) + '" data-queue="' + E(e.suggestedQueue) + '">Route to ' + E(e.suggestedQueue) + '</button></div></div>';
     }
 
-    /* form: two columns */
     var contactCell = contact
       ? ro(contact.name) + ' ' + authBadge(!!contact.authorized)
       : (e.customerId ? '<span class="muted">Not a registered contact</span> ' + authBadge(null) : authBadge(null));
@@ -859,7 +947,7 @@
       fRow('Received', ro(Desk.fmtDate(e.receivedAt) + ' (' + Desk.fmtAgo(e.receivedAt) + ')')) +
       fRow('Mailbox', ro(e.mailbox)) +
       fRow('From', '<span class="ro">' + E(e.from.name) + ' <span class="muted">&lt;' + E(e.from.address) + '&gt;</span></span>') +
-      fRow('Customer', cust ? ref('#/customer/' + cust.id, cust.name) : '<span class="muted">Unknown sender</span>') +
+      fRow('Customer', cust ? ref('#/customer/' + cust.id, cust.name) + custInfo(cust) : '<span class="muted">Unknown sender</span>') +
       fRow('Contact', contactCell);
     var right = fRow('State', ro(e.status)) +
       fRow('Queue', ro(e.queue)) +
@@ -885,181 +973,427 @@
     var activity = '<section class="form-sec"><div class="form-sec-h"><h3>Activity</h3><span class="spacer"></span>' +
       '<span class="small muted">' + e.history.length + ' events, newest first</span></div><div class="card-b thread">' + hist + '</div></section>';
 
-    return '<div class="record">' + header + '<div class="stack-xs notices">' + notices + '</div>' + form + replies + activity + '</div>';
+    return '<div class="record">' + header + '<div class="notices">' + notices + '</div>' + form + replies + activity + '</div>';
   }
 
-  /* ---------- customers ---------- */
+  /* ---------- customers: list ---------- */
+  function custSortVal(c, k) {
+    switch (k) {
+      case 'number': return parseInt(String(c.number).replace(/\D/g, ''), 10) || 0;
+      case 'name': return String(c.name).toLowerCase();
+      case 'plan': return Desk.PLANS.indexOf(c.plan);
+      case 'country': return String(c.country || '').toLowerCase();
+      case 'am': return agentName(c.accountManagerId).toLowerCase();
+      case 'tenants': return Desk.tenantsOf(c.id).length;
+      case 'contacts': return Desk.contactsOf(c.id).length;
+      case 'subs': return Desk.subscriptionsOf(c.id).length;
+      case 'open': return Desk.ticketsOf(c.id).filter(isOpen).length;
+      case 'active': return c.active === false ? 0 : 1;
+      default: return 0;
+    }
+  }
   function renderCustomers() {
-    var db = Desk.db();
-    var rows = db.customers.map(function (c) {
-      var contacts = Desk.contactsOf(c.id);
-      var auth = contacts.filter(function (x) { return x.authorized; }).length;
+    var db = Desk.db(), st = state.gsort.customers;
+    var base = db.customers, list = sortItems(base.filter(function (c) {
+      return lsMatch({ any: [c.number, c.name, c.country, custPlan(c.id)].join(' '), number: c.number, name: c.name, country: c.country });
+    }), function (c) { return custSortVal(c, st.key); }, st.dir, function (c) { return c.number; });
+    var rows = list.map(function (c) {
+      var contacts = Desk.contactsOf(c.id), auth = contacts.filter(function (x) { return x.authorized; }).length;
       var open = Desk.ticketsOf(c.id).filter(isOpen).length;
-      return '<tr class="click" data-action="go" data-href="#/customer/' + E(c.id) + '">' + cbCell() + '<td class="mono">' + E(c.number) + '</td>' +
-        '<td><strong>' + E(c.name) + '</strong><div class="small muted">' + E(c.tenant) + '</div></td>' +
-        '<td>' + planBadge(c.plan) + '</td><td>' + contacts.length + '</td><td>' + auth + '</td><td>' + open + '</td></tr>';
+      return '<tr class="click' + (c.active === false ? ' inactive' : '') + '" data-action="go" data-href="#/customer/' + E(c.id) + '">' + cbCell() +
+        '<td class="rec"><a href="#/customer/' + E(c.id) + '">' + E(c.number) + '</a></td>' +
+        '<td><strong>' + E(c.name) + '</strong></td><td>' + planBadge(c.plan) + '</td><td>' + E(c.country || '–') + '</td>' +
+        '<td>' + E(agentName(c.accountManagerId)) + '</td><td>' + Desk.tenantsOf(c.id).length + '</td>' +
+        '<td>' + contacts.length + ' / ' + auth + '</td><td>' + Desk.subscriptionsOf(c.id).length + '</td><td>' + open + '</td>' +
+        '<td>' + yesNo(c.active !== false) + '</td></tr>';
     }).join('');
-    var head = '<tr><th class="cb"></th><th>Number</th><th>Customer</th><th>SLA plan</th><th>Contacts</th><th>Authorized</th><th>Open tickets</th></tr>';
     return listShell({
-      title: 'Customers', shown: db.customers.length, total: db.customers.length, search: null, filters: '', actions: '',
-      crumb: ['All'], head: head, body: rows, colspan: 7
+      title: 'Customers', shown: list.length, total: base.length, search: CUST_SEARCH, filters: '',
+      actions: btn('New customer', 'cust-new', null, 'primary') + '<button class="btn" data-action="exp-open" data-kind="customers">Export CSV</button>',
+      crumb: ['All', 'Sorted by ' + sortLabel(CUST_COLS, st)],
+      head: thead(CUST_COLS, st, 'gsort', 'customers'), body: rows, colspan: CUST_COLS.length + 1
     });
+  }
+
+  /* ---------- customer record: editable form + related lists ---------- */
+  function custDraft(c) {
+    c = c || {};
+    return { id: c.id || '', number: c.number || nextNumber(), name: c.name || '', plan: c.plan || Desk.settings().defaultPlan,
+      accountManagerId: c.accountManagerId || '', country: c.country || '', notes: c.notes || '', active: c.active !== false, error: '' };
+  }
+  /** Customer form controls. attr = 'data-mf' (modal) or 'data-cf' (record); returns { left, right, full } HTML rows. */
+  function custFields(d, attr) {
+    var rec = attr === 'data-cf', ch = rec ? 'cf' : 'mdl';
+    function txt(k, extra) { return '<input type="text" ' + attr + '="' + k + '" data-keep="' + (rec ? 'cf-' : 'mf-') + k + '" value="' + E(d[k]) + '"' + (extra || '') + '>'; }
+    function sel(k, pairs) { return '<select data-change="' + ch + '" ' + attr + '="' + k + '" data-keep="' + (rec ? 'cf-' : 'mf-') + k + '">' + options(pairs, d[k]) + '</select>'; }
+    var amPairs = [['', 'Unassigned']].concat(Desk.db().agents.map(function (a) { return [a.id, a.name]; }));
+    return {
+      left: fRow('Number', txt('number', ' aria-label="Customer number"')) +
+        fRow('Company name *', txt('name', ' required aria-label="Company name"')) +
+        fRow('Support plan', sel('plan', Desk.PLANS.map(function (p) { return [p, p]; }))),
+      right: fRow('Account manager', sel('accountManagerId', amPairs)) +
+        fRow('Country', txt('country')) +
+        fRow('Active', '<label class="check"><input type="checkbox" data-change="' + ch + '" ' + attr + '="active" data-keep="' + (rec ? 'cf-' : 'mf-') + 'active"' + (d.active ? ' checked' : '') + '> Customer is active</label>'),
+      full: fRow('Notes', '<textarea ' + attr + '="notes" data-keep="' + (rec ? 'cf-' : 'mf-') + 'notes">' + E(d.notes) + '</textarea>', 'full')
+    };
+  }
+  function custFromDraft(d) {
+    return { id: d.id || undefined, number: String(d.number || '').trim(), name: String(d.name || '').trim(), plan: d.plan,
+      accountManagerId: d.accountManagerId || null, country: String(d.country || '').trim(), notes: String(d.notes || '').trim(), active: !!d.active };
+  }
+  function tenantDraft(cid, t) {
+    t = t || {};
+    return { id: t.id || '', customerId: cid, name: t.name || '', tenantId: t.tenantId || '', primaryDomain: t.primaryDomain || '',
+      domains: (t.domains || []).join('; '), relationship: t.relationship || 'CSP', notes: t.notes || '' };
+  }
+  function subDraft(cid, x) {
+    x = x || {};
+    return { id: x.id || '', customerId: cid, tenantId: x.tenantId || '', subscriptionId: x.subscriptionId || '', offerName: x.offerName || '',
+      sku: x.sku || '', quantity: x.quantity != null ? x.quantity : 1, status: x.status || 'Active', billingCycle: x.billingCycle || 'Annual',
+      term: x.term || '', startDate: x.startDate || '', renewalDate: x.renewalDate || '', autoRenew: x.id ? !!x.autoRenew : true };
+  }
+  function tenantRowActions(t) {
+    return '<td class="right nowrap"><button class="btn sm ghost" data-action="tenant-edit" data-id="' + E(t.id) + '">Edit</button> ' +
+      '<button class="btn sm ghost danger" data-action="tenant-remove" data-id="' + E(t.id) + '">Remove</button></td>';
+  }
+  function subRowActions(x) {
+    return '<td class="right nowrap"><button class="btn sm ghost" data-action="sub-edit" data-id="' + E(x.id) + '">Edit</button> ' +
+      '<button class="btn sm ghost danger" data-action="sub-remove" data-id="' + E(x.id) + '">Remove</button></td>';
+  }
+  function subCells(x, withCustomer) {
+    var t = x.tenantId ? Desk.tenant(x.tenantId) : null;
+    return (withCustomer ? '<td>' + ref('#/customer/' + x.customerId, custName(x.customerId)) + '</td>' : '') +
+      '<td>' + E(t ? t.name : '–') + '</td><td>' + E(x.offerName) + '</td><td class="mono">' + E(x.sku || '–') + '</td>' +
+      '<td class="right">' + E(x.quantity) + '</td><td>' + subBadge(x.status) + '</td><td>' + E(x.billingCycle || '–') + '</td>' +
+      '<td>' + renewalCell(x) + '</td><td>' + yesNo(x.autoRenew) + '</td>';
   }
   function renderCustomer(id) {
     var c = Desk.customer(id);
     if (!c) return notFound('Customer', id, '#/customers');
-    var plan = Desk.SLA_PLANS[c.plan] || Desk.SLA_PLANS.Standard;
-    var contacts = Desk.contactsOf(c.id);
+    if (!state.cdraft || state.cdraft.id !== c.id) state.cdraft = custDraft(c);
+    var d = state.cdraft;
+    var plan = Desk.SLA_PLANS[c.plan] || Desk.SLA_PLANS[Desk.settings().defaultPlan] || {};
+    var contacts = Desk.contactsOf(c.id), tenants = Desk.tenantsOf(c.id), subs = Desk.subscriptionsOf(c.id);
     var tickets = Desk.ticketsOf(c.id).slice().sort(function (a, b) { return b.updatedAt - a.updatedAt; });
-    var am = Desk.agent(c.accountManagerId);
+    var emails = Desk.db().emails.filter(function (e) { return e.customerId === c.id; });
+    var f = custFields(d, 'data-cf');
 
-    var slaRows = SEV.map(function (s) {
-      var p = plan[s];
-      return '<tr><td>' + sevChip(s) + ' ' + E(Desk.SEVERITIES[s].label) + '</td><td>' + E(Desk.fmtMinutes(p.response)) + '</td>' +
-        '<td>' + E(Desk.fmtMinutes(p.resolution)) + '</td><td>' + E(coverageLabel(p.cov)) + '</td></tr>';
-    }).join('');
-    var contactRows = contacts.map(function (k) {
-      return '<tr><td><strong>' + E(k.name) + '</strong></td><td>' + E(k.role) + '</td><td>' + E(k.email) + '</td><td>' + E(k.phone) + '</td>' +
-        '<td><button class="btn sm ghost" data-action="toggle-auth" data-id="' + E(k.id) + '" title="Click to change">' +
-        (k.authorized ? '<span class="badge ok">Authorized</span>' : '<span class="badge warn">Not authorized</span>') + '</button></td>' +
-        '<td class="right"><button class="btn sm ghost" data-action="edit-contact" data-id="' + E(k.id) + '" data-customer="' + E(c.id) + '">Edit</button> ' +
-        '<button class="btn sm ghost danger" data-action="remove-contact" data-id="' + E(k.id) + '">Remove</button></td></tr>';
-    }).join('') || '<tr><td colspan="6" class="muted">No contacts yet.</td></tr>';
-    var ticketRows = tickets.map(function (t) {
-      return '<tr class="click' + (t.unreadAgent > 0 ? ' unread' : '') + '" data-action="go" data-href="#/ticket/' + E(t.id) + '">' +
-        '<td class="rec"><a href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a></td><td>' + prioCell(t.severity) + '</td><td>' + E(t.title) + '</td>' +
-        '<td class="nowrap">' + E(t.status) + '</td><td>' + assigneeCell(t.assigneeId) + '</td><td class="small muted nowrap">' + E(Desk.fmtAgo(t.updatedAt)) + '</td></tr>';
-    }).join('') || '<tr><td colspan="6" class="muted">No tickets for this customer.</td></tr>';
+    var header = '<div class="form-h"><a class="chev" href="#/customers" title="Back to customers" aria-label="Back to customers">‹</a>' +
+      '<h1>' + E(c.name) + '</h1>' + planBadge(c.plan) + (c.active === false ? '<span class="badge">Inactive</span>' : '') +
+      '<span class="spacer"></span><div class="form-acts">' +
+      btn('Delete', 'cust-delete', c.id, 'danger') +
+      '<button class="btn" data-action="new-ticket" data-customer="' + E(c.id) + '">New ticket for this customer</button>' +
+      btn('Update', 'cust-save', c.id, 'primary') + '</div></div>';
+    var info = (d.error ? '<div class="notice bad">' + E(d.error) + '</div>' : '') +
+      '<section class="form-sec"><div class="form-sec-h"><h3>Customer information</h3><span class="spacer"></span><span class="small muted">' + tenants.length + ' tenants · ' + subs.length + ' subscriptions</span></div>' +
+      '<div class="form-cols"><div class="fcol">' + f.left + '</div><div class="fcol">' + f.right + '</div></div>' +
+      '<div class="form-full">' + f.full + '</div></section>';
 
-    var info = '<div class="card"><div class="card-h"><h3>Customer details</h3></div><div class="card-b"><dl class="dl">' +
-      '<dt>Customer number</dt><dd class="mono">' + E(c.number) + '</dd>' +
-      '<dt>Tenant domain</dt><dd>' + E(c.tenant) + '</dd>' +
-      '<dt>SLA plan</dt><dd>' + planBadge(c.plan) + '</dd>' +
-      '<dt>Account manager</dt><dd>' + E(am ? am.name : '–') + '</dd>' +
-      '<dt>Notes</dt><dd>' + E(c.notes || '–') + '</dd></dl></div></div>';
-    var slaCard = '<div class="card"><div class="card-h"><h3>SLA plan: ' + E(c.plan) + '</h3></div><div class="tbl-wrap"><table class="tbl">' +
-      '<thead><tr><th>Priority</th><th>First response</th><th>Resolution</th><th>Coverage</th></tr></thead><tbody>' + slaRows + '</tbody></table></div></div>';
-    var contactsCard = '<div class="card"><div class="card-h"><h3>Contacts</h3><span class="small muted">Only authorized contacts can open tickets</span><span class="spacer"></span>' +
-      '<button class="btn sm primary" data-action="add-contact" data-customer="' + E(c.id) + '">Add contact</button></div>' +
-      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Role</th><th>Email</th><th>Phone</th><th>Authorization</th><th></th></tr></thead>' +
-      '<tbody>' + contactRows + '</tbody></table></div></div>';
-    var ticketsCard = '<div class="card"><div class="card-h"><h3>Tickets</h3><span class="spacer"></span><span class="small muted">' + tickets.length + ' total</span></div>' +
-      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Number</th><th>Priority</th><th>Short description</th><th>State</th><th>Assigned to</th><th>Updated</th></tr></thead>' +
-      '<tbody>' + ticketRows + '</tbody></table></div></div>';
-
-    return '<div class="form-h"><a class="chev" href="#/customers" title="Back to customers" aria-label="Back to customers">‹</a>' +
-      '<h1>' + E(c.name) + '</h1>' + planBadge(c.plan) + '<span class="small muted">' + E(c.number) + '</span><span class="spacer"></span>' +
-      '<div class="form-acts"><button class="btn primary" data-action="new-ticket" data-customer="' + E(c.id) + '">New ticket for this customer</button></div></div>' +
-      '<div class="stack">' +
-        '<div class="grid-2">' + info + slaCard + '</div>' +
-        contactsCard + ticketsCard +
-      '</div>';
+    var tabs = [
+      ['contacts', 'Contacts', contacts.length], ['tenants', 'Tenants', tenants.length], ['subs', 'Subscriptions', subs.length],
+      ['tickets', 'Tickets', tickets.length], ['emails', 'Emails', emails.length], ['sla', 'SLA plan', '']
+    ];
+    var tab = state.custTab;
+    var tabHtml = '<div class="form-sec-h rel-tabs" role="tablist">' + tabs.map(function (t) {
+      return '<button type="button" role="tab" class="rtab' + (tab === t[0] ? ' on' : '') + '" data-action="cust-tab" data-tab="' + t[0] + '" aria-selected="' + (tab === t[0]) + '">' +
+        E(t[1]) + (t[2] !== '' ? ' (' + t[2] + ')' : '') + '</button>';
+    }).join('') + '</div>';
+    var body;
+    if (tab === 'contacts') {
+      body = '<div class="card-b row"><span class="small muted">Only authorized contacts can open tickets</span><span class="spacer"></span>' +
+        '<button class="btn sm primary" data-action="add-contact" data-customer="' + E(c.id) + '">Add contact</button></div>' +
+        '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Name</th><th>Role</th><th>Email</th><th>Phone</th><th>Authorization</th><th></th></tr></thead><tbody>' +
+        (contacts.map(function (k) {
+          return '<tr><td><strong>' + E(k.name) + '</strong></td><td>' + E(k.role) + '</td><td>' + E(k.email) + '</td><td>' + E(k.phone) + '</td>' +
+            '<td><button class="btn sm ghost" data-action="toggle-auth" data-id="' + E(k.id) + '" title="Click to change">' +
+            (k.authorized ? '<span class="badge ok">Authorized</span>' : '<span class="badge warn">Not authorized</span>') + '</button></td>' +
+            '<td class="right nowrap"><button class="btn sm ghost" data-action="edit-contact" data-id="' + E(k.id) + '" data-customer="' + E(c.id) + '">Edit</button> ' +
+            '<button class="btn sm ghost danger" data-action="remove-contact" data-id="' + E(k.id) + '">Remove</button></td></tr>';
+        }).join('') || '<tr><td colspan="6" class="muted">No contacts yet.</td></tr>') + '</tbody></table></div>';
+    } else if (tab === 'tenants') {
+      body = '<div class="card-b row"><span class="small muted">Microsoft Entra tenants of this customer</span><span class="spacer"></span>' +
+        '<button class="btn sm primary" data-action="tenant-new" data-customer="' + E(c.id) + '">Add tenant</button></div>' +
+        '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Tenant name</th><th>Tenant ID</th><th>Primary domain</th><th>Additional domains</th><th>Relationship</th><th>Subscriptions</th><th></th></tr></thead><tbody>' +
+        (tenants.map(function (t) {
+          return '<tr><td><strong>' + E(t.name) + '</strong></td><td class="mono">' + E(t.tenantId || '–') + '</td><td>' + E(t.primaryDomain || '–') + '</td>' +
+            '<td class="small">' + E((t.domains || []).join(', ') || '–') + '</td><td>' + E(t.relationship) + '</td>' +
+            '<td>' + subs.filter(function (x) { return x.tenantId === t.id; }).length + '</td>' + tenantRowActions(t) + '</tr>';
+        }).join('') || '<tr><td colspan="7" class="muted">No tenants yet.</td></tr>') + '</tbody></table></div>';
+    } else if (tab === 'subs') {
+      body = '<div class="card-b row"><span class="small muted">Subscriptions (offers and licences) per tenant</span><span class="spacer"></span>' +
+        '<button class="btn sm primary" data-action="sub-new" data-customer="' + E(c.id) + '">Add subscription</button></div>' +
+        '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Tenant</th><th>Product / offer</th><th>SKU</th><th class="right">Quantity</th><th>Status</th><th>Billing cycle</th><th>Renewal</th><th>Auto-renew</th><th></th></tr></thead><tbody>' +
+        (subs.map(function (x) { return '<tr>' + subCells(x, false) + subRowActions(x) + '</tr>'; }).join('') ||
+          '<tr><td colspan="9" class="muted">No subscriptions yet.</td></tr>') + '</tbody></table></div>';
+    } else if (tab === 'tickets') {
+      body = '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Number</th><th>Priority</th><th>Short description</th><th>State</th><th>Assigned to</th><th>Updated</th></tr></thead><tbody>' +
+        (tickets.map(function (t) {
+          return '<tr class="click' + (t.unreadAgent > 0 ? ' unread' : '') + '" data-action="go" data-href="#/ticket/' + E(t.id) + '"><td class="rec"><a href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a></td>' +
+            '<td>' + prioCell(t.severity) + '</td><td>' + E(t.title) + '</td><td class="nowrap">' + E(t.status) + '</td><td>' + assigneeCell(t.assigneeId) + '</td>' +
+            '<td class="small muted nowrap">' + E(Desk.fmtAgo(t.updatedAt)) + '</td></tr>';
+        }).join('') || '<tr><td colspan="6" class="muted">No tickets for this customer.</td></tr>') + '</tbody></table></div>';
+    } else if (tab === 'emails') {
+      body = '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Number</th><th>Received</th><th>From</th><th>Subject</th><th>State</th></tr></thead><tbody>' +
+        (emails.map(function (e) {
+          return '<tr class="click' + (e.unread ? ' unread' : '') + '" data-action="go" data-href="#/email/' + E(e.id) + '"><td class="rec"><a href="#/email/' + E(e.id) + '">' + E(e.id) + '</a></td>' +
+            '<td class="nowrap">' + E(Desk.fmtDate(e.receivedAt)) + '</td><td>' + E(e.from.name) + '</td><td>' + E(e.subject) + '</td><td>' + E(e.status) + '</td></tr>';
+        }).join('') || '<tr><td colspan="5" class="muted">No emails from this customer.</td></tr>') + '</tbody></table></div>';
+    } else {
+      body = '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Priority</th><th>First response</th><th>Resolution</th><th>Coverage</th></tr></thead><tbody>' +
+        SEV.map(function (s) {
+          var p = plan[s] || { response: 0, resolution: 0, cov: 'business' };
+          return '<tr><td>' + sevChip(s) + ' ' + E(Desk.SEVERITIES[s].label) + '</td><td>' + E(Desk.fmtMinutes(p.response)) + '</td>' +
+            '<td>' + E(Desk.fmtMinutes(p.resolution)) + '</td><td>' + E(coverageLabel(p.cov)) + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    var related = '<section class="form-sec related">' + tabHtml + body + '</section>';
+    return '<div class="record">' + header + info + related + '</div>';
   }
 
-  /* ---------- SLA policies (read-only) ---------- */
-  function renderSla() {
-    var plans = Object.keys(Desk.SLA_PLANS);
-    var head1 = '<tr><th rowspan="2">Priority</th>' + plans.map(function (p) { return '<th colspan="3" class="center">' + E(p) + '</th>'; }).join('') + '</tr>';
-    var head2 = '<tr>' + plans.map(function () { return '<th>First response</th><th>Resolution</th><th>Coverage</th>'; }).join('') + '</tr>';
-    var body = SEV.map(function (s) {
-      return '<tr><td>' + sevChip(s) + ' <strong>' + E(Desk.SEVERITIES[s].label) + '</strong></td>' + plans.map(function (p) {
-        var x = Desk.SLA_PLANS[p][s];
-        return '<td>' + E(Desk.fmtMinutes(x.response)) + '</td><td>' + E(Desk.fmtMinutes(x.resolution)) + '</td><td>' + E(coverageLabel(x.cov)) + '</td>';
-      }).join('') + '</tr>';
-    }).join('');
-    var days = Desk.BUSINESS.days;
-    var dayTxt = DAYN[days[0]] + '–' + DAYN[days[days.length - 1]];
-    var hours = pad(Desk.BUSINESS.startHour) + ':00–' + pad(Desk.BUSINESS.endHour) + ':00';
-
-    var matrix = '<div class="card"><div class="card-h"><h3>Response and resolution targets by plan</h3></div><div class="tbl-wrap">' +
-      '<table class="tbl sla-matrix"><thead>' + head1 + head2 + '</thead><tbody>' + body + '</tbody></table></div>' +
-      '<div class="card-b small muted">Targets are read-only here. Clocks are measured in the coverage window shown per cell.</div></div>';
-
-    var sevDefs = '<div class="card"><div class="card-h"><h3>Severity definitions</h3></div><div class="card-b sev-def">' +
-      SEV.map(function (s) {
-        return sevChip(s) + '<div><strong>' + E(Desk.SEVERITIES[s].label) + '</strong><div class="desc">' + E(Desk.SEVERITIES[s].desc) + '</div></div>';
-      }).join('') + '</div></div>';
-
-    var hoursCard = '<div class="card"><div class="card-h"><h3>Business hours</h3></div><div class="card-b stack-sm">' +
-      '<div>' + E(dayTxt) + ', ' + E(hours) + ' local time</div>' +
-      '<div class="small muted">Clocks with business-hours coverage only run inside this window. 24x7 clocks run around the clock.</div></div></div>';
-
-    var rules = '<div class="card"><div class="card-h"><h3>How the clocks work</h3></div><div class="card-b">' +
-      '<ul class="list-plain">' +
-        '<li><strong>Response clock</strong> starts when the ticket is created and stops at the first public reply from an agent. Internal notes do not stop it.</li>' +
-        '<li><strong>Resolution clock</strong> stops when the ticket is set to Resolved or Closed.</li>' +
-        '<li><strong>Pause:</strong> the resolution clock pauses while the status is ' + E(Desk.PAUSE_STATUSES.join(', ')) +
-          '. It resumes when the customer replies or the status changes.</li>' +
-        '<li><strong>Waiting on Microsoft does not pause the clock.</strong> Time spent waiting for Microsoft counts against our SLA.</li>' +
-        '<li><strong>At risk:</strong> the clock shows a warning once ' + Math.round(Desk.WARN_AT * 100) + '% of the target has been used.</li>' +
-        '<li><strong>Breached:</strong> the target has been exceeded. Raising a ticket\'s severity changes its targets.</li>' +
-      '</ul></div></div>';
-
-    return pageHead('SLA policies', '<span class="spacer"></span><span class="small muted">Read-only reference</span>') +
-      '<div class="stack">' + matrix + '<div class="grid-2">' + sevDefs + '<div class="stack">' + hoursCard + '</div></div>' + rules + '</div>';
+  /* ---------- global lists: contacts, tenants, subscriptions ---------- */
+  function listSorted(kind, list, valOf, idOf) {
+    var st = state.gsort[kind];
+    return sortItems(list, function (x) { return valOf(x, st.key); }, st.dir, idOf);
   }
-
-  /* ---------- reports ---------- */
-  function renderReports() {
-    var db = Desk.db(), all = db.tickets, n = now();
-    function count(pred) { return all.filter(pred).length; }
-    function slaStats(key) {
-      var st = { met: 0, breached: 0, prog: 0 };
-      all.forEach(function (t) {
-        var st1 = Desk.sla(t, n)[key].state;
-        if (st1 === 'met') st.met++; else if (st1 === 'breached') st.breached++; else st.prog++;
-      });
-      return st;
-    }
-    function compliance(title, st) {
-      var closed = st.met + st.breached, total = all.length || 1;
-      var pct = closed ? Math.round(st.met / closed * 100) + '%' : '–';
-      return '<div class="stack-xs"><div class="row"><strong>' + E(title) + '</strong><span class="spacer"></span><span class="big-pct">' + pct + '</span></div>' +
-        '<div class="stack-bar"><i class="ok" style="width:' + (st.met / total * 100) + '%"></i><i class="bad" style="width:' + (st.breached / total * 100) + '%"></i>' +
-        '<i class="prog" style="width:' + (st.prog / total * 100) + '%"></i></div>' +
-        '<div class="small muted">Met ' + st.met + ' · Breached ' + st.breached + ' · In progress ' + st.prog + '</div></div>';
-    }
-    var sevRows = SEV.map(function (s) {
-      return { label: s + ' – ' + Desk.SEVERITIES[s].label, value: count(function (t) { return t.severity === s; }), cls: 'sev-' + s };
+  function renderContacts() {
+    var db = Desk.db(), gf = state.gfilter;
+    var base = db.contacts;
+    var list = base.filter(function (k) {
+      var cn = custName(k.customerId);
+      if (gf.customer && k.customerId !== gf.customer) return false;
+      if (gf.auth === 'yes' && !k.authorized) return false;
+      if (gf.auth === 'no' && k.authorized) return false;
+      return lsMatch({ any: [k.name, k.email, k.phone, k.role, cn].join(' '), name: k.name, email: k.email, customer: cn });
     });
-    var statusRows = Desk.STATUSES.map(function (s) { return { label: s, value: count(function (t) { return t.status === s; }), cls: '' }; });
-    var catRows = catList().map(function (c) { return { label: c.name, value: count(function (t) { return t.categoryId === c.id; }), cls: '' }; });
-    var custRows = db.customers.map(function (c) { return { label: c.name, value: count(function (t) { return t.customerId === c.id; }), cls: '' }; });
-    var emQueueRows = db.teams.map(function (q) { return { label: q, value: db.emails.filter(function (e) { return e.queue === q; }).length, cls: '' }; });
-    var emStatusRows = Desk.EMAIL_STATUSES.map(function (s) { return { label: s, value: db.emails.filter(function (e) { return e.status === s; }).length, cls: '' }; });
-
-    function card(title, inner) { return '<div class="card"><div class="form-sec-h"><h3>' + E(title) + '</h3></div><div class="card-b">' + inner + '</div></div>'; }
-    return pageHead('Reports', '<span class="spacer"></span><span class="small muted">' + all.length + ' tickets · ' + db.emails.length + ' emails in the store</span>') +
-      '<div class="grid-2">' +
-        card('SLA compliance (all tickets)', '<div class="stack">' + compliance('First response', slaStats('response')) +
-          compliance('Resolution', slaStats('resolution')) +
-          '<div class="small muted">Percentage = met / (met + breached). Bars show all tickets.</div></div>') +
-        card('Tickets by severity', hbars(sevRows)) +
-        card('Tickets by status', hbars(statusRows)) +
-        card('Tickets by category', hbars(catRows)) +
-        card('Tickets per customer', hbars(custRows)) +
-        card('Emails by queue (all emails)', hbars(emQueueRows)) +
-        card('Emails by status', hbars(emStatusRows)) +
-      '</div>';
+    list = listSorted('contacts', list, function (k, key) {
+      switch (key) {
+        case 'name': return k.name.toLowerCase();
+        case 'customer': return custName(k.customerId).toLowerCase();
+        case 'email': return String(k.email).toLowerCase();
+        case 'phone': return String(k.phone || '');
+        case 'role': return String(k.role || '').toLowerCase();
+        case 'auth': return k.authorized ? 1 : 0;
+        case 'active': return k.active === false ? 0 : 1;
+        default: return 0;
+      }
+    }, function (k) { return k.id; });
+    var rows = list.map(function (k) {
+      return '<tr class="click' + (k.active === false ? ' inactive' : '') + '" data-action="go" data-href="#/customer/' + E(k.customerId) + '">' + cbCell() +
+        '<td><strong>' + E(k.name) + '</strong></td><td>' + ref('#/customer/' + k.customerId, custName(k.customerId)) + '</td>' +
+        '<td>' + E(k.email) + '</td><td>' + E(k.phone || '–') + '</td><td>' + E(k.role || '–') + '</td><td>' + authBadge(!!k.authorized) + '</td>' +
+        '<td>' + yesNo(k.active !== false) + '</td></tr>';
+    }).join('');
+    return listShell({
+      title: 'Contacts', shown: list.length, total: base.length, search: CONTACT_SEARCH,
+      filters: select('data-change="gfilter" data-f="customer" data-keep="gf-customer" aria-label="Customer"', [['', 'All customers']].concat(db.customers.map(function (c) { return [c.id, c.name]; })), gf.customer) +
+        select('data-change="gfilter" data-f="auth" data-keep="gf-auth" aria-label="Authorized"', [['', 'All contacts'], ['yes', 'Authorized'], ['no', 'Not authorized']], gf.auth),
+      actions: '<button class="btn" data-action="exp-open" data-kind="contacts">Export CSV</button>',
+      crumb: ['All', gf.auth ? 'Authorized = ' + (gf.auth === 'yes' ? 'yes' : 'no') : 'Authorized = any', 'Sorted by ' + sortLabel(CONTACT_COLS, state.gsort.contacts)],
+      head: thead(CONTACT_COLS, state.gsort.contacts, 'gsort', 'contacts'), body: rows, colspan: CONTACT_COLS.length + 1
+    });
+  }
+  function renderTenants() {
+    var db = Desk.db(), gf = state.gfilter;
+    var base = db.tenants;
+    var list = base.filter(function (t) {
+      var cn = custName(t.customerId);
+      if (gf.customer && t.customerId !== gf.customer) return false;
+      return lsMatch({ any: [t.name, t.tenantId, t.primaryDomain, cn].join(' '), name: t.name, tenantId: t.tenantId, domain: t.primaryDomain, customer: cn });
+    });
+    list = listSorted('tenants', list, function (t, key) {
+      switch (key) {
+        case 'name': return t.name.toLowerCase();
+        case 'customer': return custName(t.customerId).toLowerCase();
+        case 'tenantId': return String(t.tenantId || '');
+        case 'primaryDomain': return String(t.primaryDomain || '').toLowerCase();
+        case 'relationship': return String(t.relationship || '');
+        case 'subs': return db.subscriptions.filter(function (x) { return x.tenantId === t.id; }).length;
+        default: return 0;
+      }
+    }, function (t) { return t.id; });
+    var rows = list.map(function (t) {
+      return '<tr class="click" data-action="go" data-href="#/customer/' + E(t.customerId) + '">' + cbCell() + '<td><strong>' + E(t.name) + '</strong></td>' +
+        '<td>' + ref('#/customer/' + t.customerId, custName(t.customerId)) + '</td><td class="mono">' + E(t.tenantId || '–') + '</td>' +
+        '<td>' + E(t.primaryDomain || '–') + '</td><td>' + E(t.relationship) + '</td>' +
+        '<td>' + db.subscriptions.filter(function (x) { return x.tenantId === t.id; }).length + '</td></tr>';
+    }).join('');
+    return listShell({
+      title: 'Tenants', shown: list.length, total: base.length, search: TENANT_SEARCH,
+      filters: select('data-change="gfilter" data-f="customer" data-keep="gf-customer" aria-label="Customer"', [['', 'All customers']].concat(db.customers.map(function (c) { return [c.id, c.name]; })), gf.customer),
+      actions: '<button class="btn" data-action="exp-open" data-kind="tenants">Export CSV</button>',
+      crumb: ['All', 'Sorted by ' + sortLabel(TENANT_COLS, state.gsort.tenants)],
+      head: thead(TENANT_COLS, state.gsort.tenants, 'gsort', 'tenants'), body: rows, colspan: TENANT_COLS.length + 1
+    });
+  }
+  function renderSubs() {
+    var db = Desk.db(), gf = state.gfilter;
+    var base = db.subscriptions;
+    var list = base.filter(function (x) {
+      var cn = custName(x.customerId), t = x.tenantId ? Desk.tenant(x.tenantId) : null, tn = t ? t.name : '';
+      if (gf.customer && x.customerId !== gf.customer) return false;
+      if (gf.status && x.status !== gf.status) return false;
+      return lsMatch({ any: [x.offerName, x.sku, tn, cn].join(' '), offer: x.offerName, sku: x.sku, tenant: tn, customer: cn });
+    });
+    list = listSorted('subs', list, function (x, key) {
+      var t = x.tenantId ? Desk.tenant(x.tenantId) : null;
+      switch (key) {
+        case 'customer': return custName(x.customerId).toLowerCase();
+        case 'tenant': return t ? t.name.toLowerCase() : '';
+        case 'offer': return String(x.offerName).toLowerCase();
+        case 'sku': return String(x.sku || '');
+        case 'quantity': return Number(x.quantity) || 0;
+        case 'status': return Desk.SUB_STATUSES.indexOf(x.status);
+        case 'billing': return String(x.billingCycle || '');
+        case 'renewal': return String(x.renewalDate || '');
+        case 'auto': return x.autoRenew ? 1 : 0;
+        default: return 0;
+      }
+    }, function (x) { return x.id; });
+    var rows = list.map(function (x) {
+      return '<tr class="click" data-action="go" data-href="#/customer/' + E(x.customerId) + '">' + cbCell() + subCells(x, true) + '</tr>';
+    }).join('');
+    return listShell({
+      title: 'Subscriptions', shown: list.length, total: base.length, search: SUB_SEARCH,
+      filters: select('data-change="gfilter" data-f="customer" data-keep="gf-customer" aria-label="Customer"', [['', 'All customers']].concat(db.customers.map(function (c) { return [c.id, c.name]; })), gf.customer) +
+        select('data-change="gfilter" data-f="status" data-keep="gf-status" aria-label="Status"', [['', 'All statuses']].concat(Desk.SUB_STATUSES.map(function (s) { return [s, s]; })), gf.status),
+      actions: '<button class="btn" data-action="exp-open" data-kind="subscriptions">Export CSV</button>',
+      crumb: ['All', gf.status ? 'Status = ' + gf.status : 'Status = any', 'Sorted by ' + sortLabel(SUB_COLS, state.gsort.subs)],
+      head: thead(SUB_COLS, state.gsort.subs, 'gsort', 'subs'), body: rows, colspan: SUB_COLS.length + 1
+    });
   }
 
-  /* ---------- modals ---------- */
-  function showModal(inner) {
-    modalRoot.innerHTML = '<div class="modal-back"><div class="modal" role="dialog" aria-modal="true">' + inner + '</div></div>';
+  /* ---------- import data: four-step wizard on one page ---------- */
+  function impFresh() {
+    return { step: 1, kind: 'customers', text: '', fileName: '', parsed: null, map: {}, createCustomers: false, result: null, error: '' };
   }
-  function closeModal() {
-    state.modalOpen = false;
-    state.nc = null;
-    state.cm = null;
-    state.mdl = null;
-    state.pendingRender = false;
-    modalRoot.innerHTML = '';
+  function impMissing(imp) { return Desk.importer.missing(imp.kind, imp.map); }
+  function delimName(d) { return d === ';' ? 'semicolon (;)' : d === '\t' ? 'tab' : 'comma (,)'; }
+  function renderImport() {
+    var imp = state.imp || (state.imp = impFresh());
+    var schema = Desk.IMPORT_SCHEMAS[imp.kind];
+    var steps = ['What do you want to import?', 'Template', 'Your file', 'Preview and import'];
+    var bar = '<div class="wiz-steps" role="tablist">' + steps.map(function (s, i) {
+      var n = i + 1;
+      return '<button type="button" class="wiz-step' + (imp.step === n ? ' on' : '') + (imp.result && n < 4 ? ' done' : '') + '" data-action="imp-step" data-step="' + n + '">' +
+        '<span class="n">' + n + '</span>' + E(s) + '</button>';
+    }).join('') + '</div>';
+    var body = '', nav = '';
+    var next = function (n, label, disabled) {
+      return '<button class="btn primary" data-action="imp-step" data-step="' + n + '"' + (disabled ? ' disabled' : '') + '>' + E(label) + '</button>';
+    };
+    var back = function (n) { return '<button class="btn" data-action="imp-step" data-step="' + n + '">Back</button>'; };
+
+    if (imp.step === 1) {
+      var cards = [
+        ['customers', 'Customers', 'Also creates the tenant when Tenant ID or Primary domain is filled – works with the Partner Center customer list export.'],
+        ['contacts', 'Contacts', 'People of a customer. Matched by email; the customer is found by number, name or the email domain.'],
+        ['tenants', 'Tenants', 'Microsoft Entra tenants of existing customers, identified by Tenant ID or primary domain.'],
+        ['subscriptions', 'Subscriptions', 'Works with Partner Center subscription exports and reconciliation files.']
+      ];
+      body = '<div class="kind-cards" role="group" aria-label="Data type">' + cards.map(function (c) {
+        return '<button type="button" class="kind-card" data-action="imp-kind" data-kind="' + c[0] + '" aria-pressed="' + (imp.kind === c[0]) + '">' +
+          '<strong>' + E(c[1]) + '</strong><span class="small">' + E(c[2]) + '</span></button>';
+      }).join('') + '</div>' +
+      '<div class="hint">Recommended order: customers → tenants → contacts → subscriptions. Later steps find the records created by earlier ones.</div>';
+      nav = '<div class="wiz-nav"><span class="small muted">Selected: ' + E(schema.label) + '</span>' + next(2, 'Next: template') + '</div>';
+    } else if (imp.step === 2) {
+      body = '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Column</th><th>Required</th><th>Example</th><th>Notes</th></tr></thead><tbody>' +
+        schema.fields.map(function (f) {
+          return '<tr><td><strong>' + E(f.label) + '</strong></td><td>' + (f.required ? '<span class="badge warn">Required</span>' : '<span class="muted">–</span>') +
+            '</td><td class="mono small">' + E(f.example) + '</td><td class="small">' + E(fieldHelp(f)) + '</td></tr>';
+        }).join('') + '</tbody></table></div>' +
+        '<div class="stack-xs"><div class="fl-l">Template CSV</div>' +
+        '<textarea readonly class="code-area" data-template="1" aria-label="Template CSV">' + E(Desk.importer.template(imp.kind)) + '</textarea>' +
+        '<div class="row wrap"><button class="btn" data-action="imp-copy-template">Copy template</button>' +
+        '<button class="btn" data-action="imp-download-template">Download template</button>' +
+        '<span class="small muted">Template files are also in the repository under web/templates/ (' + E(schema.file) + ').</span></div></div>';
+      nav = '<div class="wiz-nav">' + back(1) + next(3, 'Next: your file') + '</div>';
+    } else if (imp.step === 3) {
+      var missing = impMissing(imp), p = imp.parsed;
+      var used = {};
+      Object.keys(imp.map).forEach(function (k) { if (imp.map[k] != null) used[imp.map[k]] = true; });
+      var ignored = p ? p.headers.filter(function (h, i) { return !used[i] && h !== ''; }) : [];
+      var hdrPairs = p ? [['', '— not in file —']].concat(p.headers.map(function (h, i) { return [String(i), h || '(empty header ' + (i + 1) + ')']; })) : [];
+      body = '<div class="file-row"><input type="file" accept=".csv,.txt,.tsv" data-change="imp-file" aria-label="CSV file">' +
+        (imp.fileName ? '<span class="small muted">Loaded ' + E(imp.fileName) + '</span>' : '') + '</div>' +
+        '<div class="stack-xs"><label class="field"><span>…or paste the CSV content here</span>' +
+        '<textarea class="code-area" data-imp="text" data-keep="imp-text" aria-label="CSV content">' + E(imp.text) + '</textarea></label>' +
+        '<div class="row wrap"><button class="btn" data-action="imp-read">Read file</button>' +
+        '<button class="link-btn" data-action="imp-sample">Load sample: Partner Center customer export</button></div></div>' +
+        (imp.error ? '<div class="notice bad">' + E(imp.error) + '</div>' : '');
+      if (p) {
+        body += '<div class="kv"><span>Delimiter: <strong>' + E(delimName(p.delimiter)) + '</strong></span><span>Data rows: <strong>' + p.rows.length + '</strong></span>' +
+          '<span>Columns in file: <strong>' + p.headers.length + '</strong></span></div>' +
+          '<div class="tbl-wrap"><table class="tbl list-tbl map-tbl"><thead><tr><th>Field</th><th>Column in your file</th></tr></thead><tbody>' +
+          schema.fields.map(function (f) {
+            var cur = imp.map[f.key] != null ? String(imp.map[f.key]) : '';
+            return '<tr><td>' + E(f.label) + (f.required ? ' <span class="badge warn">required</span>' : '') + '</td><td>' +
+              select('data-change="imp-map" data-field="' + f.key + '" aria-label="Column for ' + E(f.label) + '"', hdrPairs, cur) + '</td></tr>';
+          }).join('') + '</tbody></table></div>' +
+          '<div class="small">Ignored columns: ' + (ignored.length ? '<strong>' + E(ignored.join(', ')) + '</strong>' : 'none') + '</div>' +
+          (missing.length ? '<div class="notice bad">Map the required field' + (missing.length > 1 ? 's' : '') + ' first: ' + E(missing.join(', ')) + '</div>' : '<div class="notice">All required fields are mapped.</div>');
+        if (imp.kind === 'tenants' || imp.kind === 'subscriptions') {
+          body += '<label class="check"><input type="checkbox" data-change="imp-create"' + (imp.createCustomers ? ' checked' : '') +
+            '> Create customers that do not exist yet (uses the customer name column)</label>';
+        }
+      }
+      nav = '<div class="wiz-nav">' + back(2) + next(4, 'Next: preview', !p || missing.length > 0) + '</div>';
+    } else {
+      var pp = imp.parsed;
+      if (!pp) {
+        body = '<div class="notice warn">Read a file in step 3 first.</div>';
+      } else {
+        var mapped = schema.fields.filter(function (f) { return imp.map[f.key] != null; });
+        var sample = Desk.importer.records(imp.kind, pp.rows.slice(0, 10), imp.map);
+        var miss = impMissing(imp);
+        body = '<div class="small muted">First ' + Math.min(10, pp.rows.length) + ' of ' + pp.rows.length + ' rows, mapped fields only.</div>' +
+          '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Row</th>' + mapped.map(function (f) { return '<th>' + E(f.label) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+          sample.map(function (r, i) {
+            return '<tr><td>' + (i + 1) + '</td>' + mapped.map(function (f) { return '<td class="small">' + E(r[f.key] || '') + '</td>'; }).join('') + '</tr>';
+          }).join('') + '</tbody></table></div>';
+        if (imp.result) {
+          var res = imp.result;
+          body += '<div class="summary"><div><b>' + res.created + '</b><span>created</span></div><div><b>' + res.updated + '</b><span>updated</span></div>' +
+            '<div><b>' + res.skipped.length + '</b><span>skipped</span></div></div>' +
+            '<div class="notice">' + res.created + ' created, ' + res.updated + ' updated, ' + res.skipped.length + ' skipped.</div>';
+          if (res.skipped.length) {
+            body += '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Row</th><th>Reason</th></tr></thead><tbody>' +
+              res.skipped.map(function (s) { return '<tr><td>' + s.row + '</td><td>' + E(s.reason) + '</td></tr>'; }).join('') + '</tbody></table></div>';
+          }
+          body += '<div class="row"><span class="spacer"></span><button class="btn primary" data-action="imp-again">Import another file</button></div>';
+        } else {
+          body += '<div class="row wrap"><span class="small muted">' + E(schema.label) + ' · ' + pp.rows.length + ' rows</span><span class="spacer"></span>' +
+            '<button class="btn primary" data-action="imp-run"' + (miss.length ? ' disabled' : '') + '>Import ' + pp.rows.length + ' rows</button></div>';
+          if (miss.length) body += '<div class="notice bad">Map the required field' + (miss.length > 1 ? 's' : '') + ' in step 3: ' + E(miss.join(', ')) + '</div>';
+        }
+      }
+      nav = imp.result ? '' : '<div class="wiz-nav">' + back(3) + '</div>';
+    }
+    return pageHead('Import data', '<span class="spacer"></span><span class="small muted">Customers, contacts, tenants and subscriptions from CSV</span>') +
+      '<div class="wiz-card">' + bar + '<div class="stack-sm">' + body + '</div>' + nav + '</div>';
+  }
+  function impChangeKind(kind) {
+    var imp = state.imp;
+    imp.kind = kind; imp.parsed = null; imp.map = {}; imp.result = null; imp.error = ''; imp.createCustomers = false;
+  }
+  function impRead() {
+    var imp = state.imp;
+    if (!String(imp.text || '').trim()) { imp.error = 'Choose a file or paste the CSV content first.'; return; }
+    var p = Desk.csv.parse(imp.text);
+    if (!p.headers.some(function (h) { return h !== ''; })) { imp.error = 'The file has no header row.'; imp.parsed = null; return; }
+    if (!p.rows.length) { imp.error = 'The file has a header row but no data rows.'; imp.parsed = null; return; }
+    imp.parsed = p; imp.map = Desk.importer.autoMap(imp.kind, p.headers); imp.result = null; imp.error = '';
+  }
+  function impRun() {
+    var imp = state.imp;
+    if (!imp.parsed || impMissing(imp).length) return;
+    var recs = Desk.importer.records(imp.kind, imp.parsed.rows, imp.map);
+    var res = Desk.importRecords(imp.kind, recs, { createCustomers: !!imp.createCustomers });
+    imp.result = res;
     render();
   }
-  function firstContactId(cid) {
-    var list = Desk.contactsOf(cid), auth = list.filter(function (c) { return c.authorized; })[0];
-    return auth ? auth.id : (list[0] ? list[0].id : '');
-  }
+
+  /* ---------- customer / contact / tenant / subscription administration (agent GUI) ---------- */
   function openNewTicket(customerId) {
     var custs = Desk.db().customers;
     var cid = customerId && Desk.customer(customerId) ? customerId : (custs[0] ? custs[0].id : '');
@@ -1103,11 +1437,13 @@
     }));
     var emailNote = em ? '<div class="notice full">Created from email <strong>' + E(em.id) + '</strong> (' + E(em.from.address) +
       '). The email is marked as converted and linked to the new ticket.</div>' : '';
+    var custInfoNote = Desk.customer(f.customerId) ? '<div class="full small muted">' + custInfo(Desk.customer(f.customerId)) + '</div>' : '';
     var inner = '<div class="modal-h"><h2>New ticket</h2><span class="spacer"></span><span class="small muted">' +
         (em ? 'From email ' + E(em.id) : 'Logged on behalf of a customer') + '</span></div>' +
       '<div class="modal-b stack"><div class="form-grid">' + emailNote +
         field('Customer', ncSel('customerId', custPairs, f.customerId)) +
         field('Contact', ncSel('contactId', contactPairs, f.contactId, !contacts.length)) +
+        custInfoNote +
         warn +
         field('Source', em
           ? select('data-nc="source" aria-label="Source" disabled', [['Email', 'Email']], 'Email')
@@ -1139,6 +1475,10 @@
     if (key === 'product') state.nc.reason = '';
     renderNewTicketModal();
   }
+  function firstContactId(cid) {
+    var list = Desk.contactsOf(cid), auth = list.filter(function (c) { return c.authorized; })[0];
+    return auth ? auth.id : (list[0] ? list[0].id : '');
+  }
   function setNcError(msg) { state.nc.error = msg; renderNewTicketModal(); }
   function createFromModal() {
     var f = state.nc;
@@ -1151,7 +1491,9 @@
       severity: f.severity, caseType: f.caseType, categoryId: f.categoryId, product: f.product, reason: f.reason,
       environment: f.environment.trim(), impact: f.impact.trim(), source: f.source
     };
-    var t = f.emailId ? (data.team = f.team, Desk.emailToTicket(f.emailId, data, agentActor())) : Desk.createTicket(data, agentActor());
+    var t;
+    if (f.emailId) { data.team = f.team; t = Desk.emailToTicket(f.emailId, data, agentActor()); }
+    else t = Desk.createTicket(data, agentActor());
     closeModal();
     location.hash = '#/ticket/' + t.id;
   }
@@ -1199,12 +1541,12 @@
     if (k) Desk.confirm('Remove ' + k.name + ' from this customer? Existing tickets keep their history.', 'Remove contact', function () { Desk.removeContact(id); });
   }
 
-  /* ---------- mailbox modals ---------- */
+  /* ---------- mailbox and administration modals ---------- */
   var MDL = {
     sim: function (m) {
       var d = m.d;
       var sampleOpts = [['', '– Choose a ready-made sample –']].concat(SAMPLES.map(function (s) { return [s.id, s.label]; }));
-      return '<div class="modal-h"><h2>Simulate incoming email</h2><span class="spacer"></span><span class="small muted">' + E(Desk.MAILBOX) + '</span></div>' +
+      return '<div class="modal-h"><h2>Simulate incoming email</h2><span class="spacer"></span><span class="small">' + E(Desk.MAILBOX) + '</span></div>' +
         '<div class="modal-b stack"><div class="form-grid">' +
           field('Sample', select('data-change="sample" aria-label="Sample"', sampleOpts, d.sample), 'full') +
           field('From name', '<input type="text" data-mf="fname" value="' + E(d.fname) + '" placeholder="Sender name">') +
@@ -1224,9 +1566,9 @@
       var pairs = [['', '– Select open ticket –']].concat(tickets.map(function (t) {
         return [t.id, t.id + ' · ' + t.title + ' (' + custName(t.customerId) + ')'];
       }));
-      return '<div class="modal-h"><h2>Add to existing ticket</h2><span class="spacer"></span><span class="small muted">' + E(m.id) + '</span></div>' +
+      return '<div class="modal-h"><h2>Add to existing ticket</h2><span class="spacer"></span><span class="small">' + E(m.id) + '</span></div>' +
         '<div class="modal-b stack">' +
-          field('Open ticket', select('data-change="mdl" data-mf="ticketId" aria-label="Open ticket"', pairs, m.d.ticketId), '') +
+          field('Open ticket', select('data-change="mdl" data-mf="ticketId" aria-label="Open ticket"', pairs, m.d.ticketId)) +
           '<div class="hint">The email is added to the ticket conversation as “Email received”. Tickets of the sender’s customer are listed first.</div>' +
           (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') +
         '</div>' +
@@ -1239,7 +1581,7 @@
         ? (cust && cust.accountManagerId ? 'The email is assigned to the account manager of ' + cust.name + ': ' + agentName(cust.accountManagerId) + '.'
           : 'No account manager is registered for this sender. The email stays unassigned in the Account Management queue.')
         : 'The Sales team picks the email up from the Sales queue.';
-      return '<div class="modal-h"><h2>Route to ' + E(q) + '</h2><span class="spacer"></span><span class="small muted">' + E(m.id) + '</span></div>' +
+      return '<div class="modal-h"><h2>Route to ' + E(q) + '</h2><span class="spacer"></span><span class="small">' + E(m.id) + '</span></div>' +
         '<div class="modal-b stack">' +
           '<div class="hint">' + E(hint) + '</div>' +
           field('Note for the team (optional)', '<textarea data-mf="note" placeholder="Why this is routed here">' + E(m.d.note) + '</textarea>') +
@@ -1249,7 +1591,7 @@
     forward: function (m) {
       var e = Desk.email(m.id);
       var teams = techTeams().filter(function (x) { return !e || x !== e.queue; });
-      return '<div class="modal-h"><h2>Forward to team</h2><span class="spacer"></span><span class="small muted">' + E(m.id) + '</span></div>' +
+      return '<div class="modal-h"><h2>Forward to team</h2><span class="spacer"></span><span class="small">' + E(m.id) + '</span></div>' +
         '<div class="modal-b stack"><div class="form-grid">' +
           field('Team', select('data-change="mdl" data-mf="team" aria-label="Team"', teams.map(function (x) { return [x, x]; }), m.d.team), 'full') +
           field('Note for the team (optional)', '<textarea data-mf="note" placeholder="What the team should look at">' + E(m.d.note) + '</textarea>', 'full') +
@@ -1257,7 +1599,7 @@
         '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Forward</button></div>';
     },
     reply: function (m) {
-      return '<div class="modal-h"><h2>Reply by email</h2><span class="spacer"></span><span class="small muted">' + E(m.id) + '</span></div>' +
+      return '<div class="modal-h"><h2>Reply by email</h2><span class="spacer"></span><span class="small">' + E(m.id) + '</span></div>' +
         '<div class="modal-b stack">' +
           field('Reply', '<textarea data-mf="body" style="min-height:170px">' + E(m.d.body) + '</textarea>') +
           '<div class="hint">Mock – the reply is recorded on the email. Nothing is sent.</div>' +
@@ -1267,16 +1609,66 @@
     },
     close: function (m) {
       var reasons = ['Answered by email', 'Spam / newsletter', 'Duplicate', 'No action needed'];
-      return '<div class="modal-h"><h2>Close without ticket</h2><span class="spacer"></span><span class="small muted">' + E(m.id) + '</span></div>' +
+      return '<div class="modal-h"><h2>Close without ticket</h2><span class="spacer"></span><span class="small">' + E(m.id) + '</span></div>' +
         '<div class="modal-b stack">' +
           field('Reason', select('data-change="mdl" data-mf="reason" aria-label="Reason"', reasons.map(function (x) { return [x, x]; }), m.d.reason)) +
           '<div class="hint">The email stays in the processed list and can be reopened later.</div>' +
         '</div>' +
         '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Close email</button></div>';
+    },
+    customer: function (m) {
+      var f = custFields(m.d, 'data-mf');
+      return '<div class="modal-h"><h2>New customer</h2><span class="spacer"></span><span class="small">Company name is required</span></div>' +
+        '<div class="modal-b stack"><div class="stack-sm">' + f.left + f.right + f.full + '</div>' +
+        (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') + '</div>' +
+        '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Create customer</button></div>';
+    },
+    tenant: function (m) {
+      var d = m.d;
+      var rels = Desk.RELATIONSHIPS.map(function (x) { return [x, x]; });
+      return '<div class="modal-h"><h2>' + (d.id ? 'Edit tenant' : 'Add tenant') + '</h2><span class="spacer"></span><span class="small">' + E(custName(d.customerId)) + '</span></div>' +
+        '<div class="modal-b stack"><div class="form-grid">' +
+          field('Tenant name *', '<input type="text" data-mf="name" value="' + E(d.name) + '">') +
+          field('Relationship', select('data-change="mdl" data-mf="relationship" aria-label="Relationship"', rels, d.relationship)) +
+          field('Tenant ID (Entra GUID)', '<input type="text" data-mf="tenantId" class="mono" value="' + E(d.tenantId) + '" placeholder="11111111-2222-3333-4444-555555555555">') +
+          field('Primary domain', '<input type="text" data-mf="primaryDomain" value="' + E(d.primaryDomain) + '" placeholder="contoso.example">') +
+          field('Additional domains', '<input type="text" data-mf="domains" value="' + E(d.domains) + '" placeholder="separated by ; or ,">', 'full') +
+          field('Notes', '<textarea data-mf="notes">' + E(d.notes) + '</textarea>', 'full') +
+        '</div>' + (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') + '</div>' +
+        '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Save tenant</button></div>';
+    },
+    sub: function (m) {
+      var d = m.d, tenants = Desk.tenantsOf(d.customerId);
+      var sel = function (k, pairs) { return select('data-change="mdl" data-mf="' + k + '" aria-label="' + E(k) + '"', pairs, d[k]); };
+      return '<div class="modal-h"><h2>' + (d.id ? 'Edit subscription' : 'Add subscription') + '</h2><span class="spacer"></span><span class="small">' + E(custName(d.customerId)) + '</span></div>' +
+        '<div class="modal-b stack"><div class="form-grid">' +
+          field('Tenant', sel('tenantId', [['', '– none –']].concat(tenants.map(function (t) { return [t.id, t.name]; })))) +
+          field('Status', sel('status', Desk.SUB_STATUSES.map(function (s) { return [s, s]; }))) +
+          field('Product / offer *', '<input type="text" data-mf="offerName" value="' + E(d.offerName) + '" placeholder="Microsoft 365 Business Premium">', 'full') +
+          field('SKU / product ID', '<input type="text" data-mf="sku" class="mono" value="' + E(d.sku) + '">') +
+          field('Quantity', '<input type="number" min="0" data-mf="quantity" value="' + E(d.quantity) + '">') +
+          field('Billing cycle', sel('billingCycle', Desk.BILLING_CYCLES.map(function (b) { return [b, b]; }))) +
+          field('Term', '<input type="text" data-mf="term" value="' + E(d.term) + '" placeholder="P1Y">') +
+          field('Subscription ID (Microsoft GUID)', '<input type="text" data-mf="subscriptionId" class="mono" value="' + E(d.subscriptionId) + '">', 'full') +
+          field('Start date', '<input type="date" data-mf="startDate" value="' + E(d.startDate) + '">') +
+          field('Renewal / end date', '<input type="date" data-mf="renewalDate" value="' + E(d.renewalDate) + '">') +
+          '<label class="check full"><input type="checkbox" data-change="mdl" data-mf="autoRenew"' + (d.autoRenew ? ' checked' : '') + '> Auto-renew</label>' +
+        '</div>' + (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') + '</div>' +
+        '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Save subscription</button></div>';
+    },
+    export: function (m) {
+      var kind = m.d.kind, csv = Desk.importer.exportCsv(kind), rows = csv.split(/\r?\n/).filter(Boolean).length - 1;
+      return '<div class="modal-h"><h2>Export ' + E(Desk.IMPORT_SCHEMAS[kind].label) + ' as CSV</h2><span class="spacer"></span><span class="small">' + rows + ' rows</span></div>' +
+        '<div class="modal-b stack"><textarea readonly class="code-area" data-export="1" aria-label="CSV export">' + E(csv) + '</textarea>' +
+        '<div class="hint">Downloads are blocked in the embedded viewer, so the file is shown here. Copy it, or download it where the browser allows downloads. The format matches the import templates.</div></div>' +
+        '<div class="modal-f"><button class="btn" data-action="modal-close">Close</button><button class="btn" data-action="exp-copy">Copy to clipboard</button>' +
+        '<button class="btn primary" data-action="exp-download" data-kind="' + E(kind) + '">Download .csv</button></div>';
     }
   };
+  function tenantDraftFor(cid, id) { return tenantDraft(cid, id ? Desk.tenant(id) : null); }
   function openMdl(kind, id, extra) {
     var e = id ? Desk.email(id) : null, d = {};
+    extra = extra || {};
     if (kind === 'sim') d = { fname: '', faddr: '', subject: '', body: '', sample: '' };
     if (kind === 'link') d = { ticketId: e && e.mentionsTicketId ? e.mentionsTicketId : '' };
     if (kind === 'route') d = { queue: extra.queue, note: '' };
@@ -1286,11 +1678,17 @@
     }
     if (kind === 'reply') d = { body: 'Hello ' + (e && e.from.name.indexOf('@') === -1 ? e.from.name.split(' ')[0] : '') + ',\n\n' };
     if (kind === 'close') d = { reason: 'Answered by email' };
+    if (kind === 'customer') d = custDraft(null);
+    if (kind === 'tenant') d = tenantDraftFor(extra.customerId, extra.tenantId);
+    if (kind === 'sub') d = subDraft(extra.customerId, extra.subId ? Desk.subscription(extra.subId) : null);
+    if (kind === 'export') d = { kind: extra.kind };
+    if (kind === 'addplan') d = { name: '', copyFrom: Desk.PLANS[0] || '' };
+    if (kind === 'delplan') d = { name: extra.name, moveTo: Desk.PLANS.filter(function (p) { return p !== extra.name; })[0] || '' };
     state.mdl = { kind: kind, id: id, d: d, error: '' };
     state.modalOpen = true;
     showModal(MDL[kind](state.mdl));
     var first = modalRoot.querySelector('[data-mf]');
-    if (first && kind !== 'reply') first.focus();
+    if (first && kind !== 'reply' && kind !== 'export') first.focus();
   }
   function renderMdl() {
     if (state.mdl) showModal(MDL[state.mdl.kind](state.mdl));
@@ -1308,6 +1706,13 @@
     if (!e) return;
     if (queue === 'Account Management' && e.assigneeId) toast('Routed to Account Management – assigned to account manager ' + agentName(e.assigneeId));
     else toast((isTech(queue) ? 'Forwarded to ' : 'Routed to ') + queue);
+  }
+  function submitCustomer(d, id) {
+    var data = custFromDraft(d);
+    if (id) data.id = id;
+    if (!data.name) return { error: 'Please enter the company name.' };
+    if (!data.number) data.number = nextNumber();
+    return { data: data };
   }
   function submitMdl() {
     var m = state.mdl, d = m.d;
@@ -1337,7 +1742,7 @@
         return doRoute(m.id, d.team, String(d.note || '').trim());
       case 'reply': {
         var body = String(d.body || '').trim();
-        if (!body || body === 'Hello,' || /^Hello\s*,$/.test(body)) return mdlError('Write the reply first.');
+        if (!body || /^Hello\s*,$/.test(body)) return mdlError('Write the reply first.');
         closeModal();
         Desk.replyEmail(m.id, body, agentActor());
         toast('Reply recorded (mock – no email is sent)');
@@ -1347,12 +1752,85 @@
         closeModal();
         Desk.closeEmail(m.id, d.reason, agentActor());
         return;
+      case 'customer': {
+        var cu = submitCustomer(d, null);
+        if (cu.error) return mdlError(cu.error);
+        closeModal();
+        var created = Desk.saveCustomer(cu.data);
+        toast('Customer ' + created.name + ' created');
+        location.hash = '#/customer/' + created.id;
+        return;
+      }
+      case 'tenant': {
+        var tn = String(d.name || '').trim();
+        if (!tn) return mdlError('Enter the tenant name.');
+        if (!String(d.tenantId || '').trim() && !String(d.primaryDomain || '').trim()) return mdlError('Enter the tenant ID or the primary domain.');
+        var doms = String(d.domains || '').split(/[;,]/).map(function (x) { return x.trim(); }).filter(Boolean);
+        var rec = { customerId: d.customerId, name: tn, tenantId: String(d.tenantId || '').trim(), primaryDomain: String(d.primaryDomain || '').trim(),
+          domains: doms, relationship: d.relationship, notes: String(d.notes || '').trim() };
+        if (d.id) rec.id = d.id;
+        closeModal();
+        Desk.saveTenant(rec);
+        toast('Tenant saved');
+        return;
+      }
+      case 'sub': {
+        if (!String(d.offerName || '').trim()) return mdlError('Enter the product or offer name.');
+        if (!(Number(d.quantity) >= 0) || d.quantity === '') return mdlError('Enter a quantity (0 or more).');
+        var sub = { customerId: d.customerId, tenantId: d.tenantId || null, subscriptionId: String(d.subscriptionId || '').trim(), offerName: String(d.offerName).trim(),
+          sku: String(d.sku || '').trim(), quantity: Number(d.quantity), status: d.status, billingCycle: d.billingCycle, term: String(d.term || '').trim(),
+          startDate: d.startDate || '', renewalDate: d.renewalDate || '', autoRenew: !!d.autoRenew };
+        if (d.id) sub.id = d.id;
+        closeModal();
+        Desk.saveSubscription(sub);
+        toast('Subscription saved');
+        return;
+      }
+      case 'addplan': {
+        var pn = String(d.name || '').trim();
+        if (!pn) return mdlError('Enter a name for the plan.');
+        var src = Desk.settings().plans[d.copyFrom];
+        if (!src) return mdlError('Choose the plan to copy the targets from.');
+        try { Desk.savePlan(null, pn, JSON.parse(JSON.stringify(src)), agentActor()); }
+        catch (err) { return mdlError(err.message); }
+        closeModal();
+        toast('Plan saved');
+        return;
+      }
+      case 'delplan': {
+        try { Desk.removePlan(d.name, d.moveTo, agentActor()); }
+        catch (err) { return mdlError(err.message); }
+        closeModal();
+        toast('Plan deleted');
+        return;
+      }
       default:
         closeModal();
     }
   }
 
-  /* ---------- ticket property changes ---------- */
+  /* ---------- customer record actions ---------- */
+  function saveCustomerDraft(id) {
+    var d = state.cdraft;
+    if (!d) return;
+    var cu = submitCustomer(d, id);
+    if (cu.error) { d.error = cu.error; return render(); }
+    d.error = '';
+    Desk.saveCustomer(cu.data);
+    toast('Saved');
+  }
+  function deleteCustomer(id) {
+    var c = Desk.customer(id);
+    if (!c) return;
+    Desk.confirm('Delete customer ' + c.name + '? Its contacts, tenants and subscriptions are removed. Customers with tickets or emails are deactivated instead, so the history stays intact.', 'Delete',
+      function () {
+        state.cdraft = null;
+        var res = Desk.removeCustomer(id);
+        if (res === 'removed') { toast('Customer removed'); location.hash = '#/customers'; }
+        else if (res === 'deactivated') toast('Customer has tickets or emails and was deactivated instead');
+        render();
+      });
+  }
   function propChange(tid, key, val) {
     var t = Desk.ticket(tid);
     if (!t) return;
@@ -1377,6 +1855,9 @@
     }
     Desk.updateTicket(tid, patch, agentActor());
   }
+
+  /* ---------- export and copy helpers ---------- */
+  function showExport(kind) { openMdl('export', null, { kind: kind }); }
 
   /* ---------- global search ---------- */
   function searchItem(href, title, sub) {
@@ -1422,6 +1903,7 @@
     el.className = 'toast';
     el.setAttribute('role', 'status');
     el.textContent = msg;
+    while (toastRoot.children.length >= 4) toastRoot.removeChild(toastRoot.firstChild);
     toastRoot.appendChild(el);
     setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 5000);
   }
@@ -1461,6 +1943,7 @@
   function resetDemo() {
     Desk.confirm('Reset all demo data to the original seed? Changes made in both GUIs will be lost.', 'Reset data', function () {
       state.suppressToasts = true;
+      state.imp = null;
       Desk.reset();
       location.hash = '#/dashboard';
     });
@@ -1493,6 +1976,13 @@
         render();
         break;
       }
+      case 'gsort': {
+        var gk = el.getAttribute('data-kind'), gkey = el.getAttribute('data-key');
+        var cur = state.gsort[gk];
+        state.gsort[gk] = cur.key === gkey ? { key: gkey, dir: -cur.dir } : { key: gkey, dir: 1 };
+        render();
+        break;
+      }
       case 'clear-filters':
         state.filters = { sev: '', customer: '', team: '', category: '' };
         render();
@@ -1511,6 +2001,10 @@
         break;
       case 'rel-tab':
         state.relTab = el.getAttribute('data-tab') === 'others' ? 'others' : 'emails';
+        render();
+        break;
+      case 'cust-tab':
+        state.custTab = el.getAttribute('data-tab');
         render();
         break;
       case 'canned': {
@@ -1544,6 +2038,84 @@
         break;
       case 'simulate':
         openMdl('sim', null);
+        break;
+      case 'cust-new':
+        openMdl('customer', null);
+        break;
+      case 'cust-save':
+        saveCustomerDraft(id);
+        break;
+      case 'cust-delete':
+        deleteCustomer(id);
+        break;
+      case 'tenant-new':
+        openMdl('tenant', null, { customerId: el.getAttribute('data-customer') });
+        break;
+      case 'tenant-edit':
+        openMdl('tenant', null, { tenantId: id, customerId: Desk.tenant(id) ? Desk.tenant(id).customerId : '' });
+        break;
+      case 'tenant-remove': {
+        var tr = Desk.tenant(id);
+        if (tr) Desk.confirm('Remove tenant ' + tr.name + '? Its subscriptions stay on the customer without a tenant.', 'Remove tenant', function () { Desk.removeTenant(id); });
+        break;
+      }
+      case 'sub-new':
+        openMdl('sub', null, { customerId: el.getAttribute('data-customer') });
+        break;
+      case 'sub-edit': {
+        var se = Desk.subscription(id);
+        if (se) openMdl('sub', null, { customerId: se.customerId, subId: id });
+        break;
+      }
+      case 'sub-remove': {
+        var sr = Desk.subscription(id);
+        if (sr) Desk.confirm('Remove subscription ' + sr.offerName + '?', 'Remove subscription', function () { Desk.removeSubscription(id); });
+        break;
+      }
+      case 'exp-open':
+        showExport(el.getAttribute('data-kind'));
+        break;
+      case 'exp-copy': {
+        var ta = modalRoot.querySelector('[data-export]');
+        copyText(ta ? ta.value : '', ta);
+        break;
+      }
+      case 'exp-download':
+        downloadText(el.getAttribute('data-kind') + '.csv', Desk.importer.exportCsv(el.getAttribute('data-kind')));
+        break;
+      case 'imp-step': {
+        var n = parseInt(el.getAttribute('data-step'), 10);
+        if (state.imp) state.imp.step = n;
+        render();
+        break;
+      }
+      case 'imp-kind':
+        impChangeKind(el.getAttribute('data-kind'));
+        render();
+        break;
+      case 'imp-copy-template': {
+        var tt = view.querySelector('[data-template]');
+        copyText(tt ? tt.value : Desk.importer.template(state.imp.kind), tt);
+        break;
+      }
+      case 'imp-download-template':
+        downloadText(Desk.IMPORT_SCHEMAS[state.imp.kind].file, Desk.importer.template(state.imp.kind));
+        break;
+      case 'imp-sample':
+        state.imp.text = PARTNER_SAMPLE;
+        state.imp.error = '';
+        render();
+        break;
+      case 'imp-read':
+        impRead();
+        render();
+        break;
+      case 'imp-run':
+        impRun();
+        break;
+      case 'imp-again':
+        state.imp = impFresh();
+        render();
         break;
       case 'add-contact':
         openContactModal(el.getAttribute('data-customer'), null);
@@ -1594,6 +2166,46 @@
       case 'em-reopen':
         Desk.reopenEmail(id, agentActor());
         break;
+      case 'sd-plan-save':
+        sdPlanSave(el.getAttribute('data-plan'));
+        break;
+      case 'sd-plan-delete':
+        sdPlanDelete(el.getAttribute('data-plan'));
+        break;
+      case 'sd-plan-add':
+        openMdl('addplan', null);
+        break;
+      case 'sd-def-save':
+        sdSaveSettings(defDraft(), { defaultPlan: defDraft().plan }, 'Default plan saved', function () { state.sd.def = null; });
+        break;
+      case 'sd-sev-save': {
+        var sevRows = sevDraft().rows, sevPatch = {};
+        SEVS.forEach(function (s) { sevPatch[s] = { label: sevRows[s].label, desc: sevRows[s].desc }; });
+        sdSaveSettings(sevDraft(), { severities: sevPatch }, 'Severity names saved', function () { state.sd.sev = null; });
+        break;
+      }
+      case 'sd-bus-save': {
+        var bz = busDraft();
+        sdSaveSettings(bz, { business: { startHour: Number(bz.start), endHour: Number(bz.end), days: bz.days.slice() } },
+          'Business hours saved', function () { state.sd.bus = null; });
+        break;
+      }
+      case 'sd-clock-save': {
+        var ck = clockDraft();
+        sdSaveSettings(ck, { warnAt: Number(ck.warn) / 100, pauseStatuses: ck.pause.slice() }, 'Clock settings saved', function () { state.sd.clock = null; });
+        break;
+      }
+      case 'sd-reset':
+        Desk.confirm('Reset all service-level settings to the delivered values? Plans, severity names, business hours and clock settings go back to the original values.', 'Reset',
+          function () {
+            try {
+              Desk.resetSlaSettings(agentActor());
+              state.sd = freshSd();
+              toast('Service-level settings reset to the delivered values');
+            } catch (err) { state.sd.resetErr = err.message; }
+            render();
+          });
+        break;
       case 'reset-demo':
         resetDemo();
         break;
@@ -1608,6 +2220,7 @@
     var el = tgt.closest ? tgt.closest('[data-action]') : null;
     if (el) action(el.getAttribute('data-action'), el);
   }
+  function fieldValue(el) { return el.type === 'checkbox' ? el.checked : el.value; }
   function onChange(e) {
     var el = e.target, ch = el.getAttribute('data-change');
     if (!ch) return;
@@ -1619,6 +2232,10 @@
         break;
       case 'filter':
         state.filters[el.getAttribute('data-f')] = el.value;
+        render();
+        break;
+      case 'gfilter':
+        state.gfilter[el.getAttribute('data-f')] = el.value;
         render();
         break;
       case 'ls-col':
@@ -1650,10 +2267,65 @@
         if (state.cm) { state.cm.authorized = el.checked; renderContactModal(); }
         break;
       case 'mdl':
-        if (state.mdl) state.mdl.d[el.getAttribute('data-mf')] = el.value;
+        if (state.mdl) state.mdl.d[el.getAttribute('data-mf')] = fieldValue(el);
+        break;
+      case 'cf':
+        if (state.cdraft) state.cdraft[el.getAttribute('data-cf')] = fieldValue(el);
         break;
       case 'sample':
         applySample(el.value);
+        break;
+      case 'imp-file': {
+        var f = el.files && el.files[0];
+        if (!f) break;
+        var reader = new FileReader();
+        reader.onload = function () {
+          if (!state.imp) state.imp = impFresh();
+          state.imp.text = String(reader.result || '');
+          state.imp.fileName = f.name;
+          state.imp.error = '';
+          render();
+        };
+        reader.onerror = function () { if (state.imp) state.imp.error = 'The file could not be read.'; render(); };
+        reader.readAsText(f);
+        break;
+      }
+      case 'imp-map': {
+        var fk = el.getAttribute('data-field');
+        if (el.value === '') delete state.imp.map[fk]; else state.imp.map[fk] = parseInt(el.value, 10);
+        state.imp.result = null;
+        render();
+        break;
+      }
+      case 'sd-unit':
+        sdUnitChange(el);
+        break;
+      case 'sd-cov':
+        sdCovChange(el);
+        break;
+      case 'sd-def':
+        defDraft().plan = el.value;
+        break;
+      case 'sd-bus-start':
+        busDraft().start = el.value;
+        break;
+      case 'sd-bus-end':
+        busDraft().end = el.value;
+        break;
+      case 'sd-bus-day': {
+        var dayNo = parseInt(el.getAttribute('data-day'), 10), bd = busDraft();
+        if (el.checked) { if (bd.days.indexOf(dayNo) === -1) bd.days.push(dayNo); }
+        else bd.days = bd.days.filter(function (x) { return x !== dayNo; });
+        break;
+      }
+      case 'sd-pause': {
+        var pst = el.getAttribute('data-val'), cd = clockDraft();
+        if (el.checked) { if (cd.pause.indexOf(pst) === -1) cd.pause.push(pst); }
+        else cd.pause = cd.pause.filter(function (x) { return x !== pst; });
+        break;
+      }
+      case 'imp-create':
+        state.imp.createCustomers = el.checked;
         break;
       default:
         break;
@@ -1672,19 +2344,348 @@
       renderNav();
       return;
     }
+    if (el.hasAttribute('data-sd')) { sdInput(el); return; }
+    if (el.getAttribute('data-imp') === 'text') { if (state.imp) state.imp.text = el.value; return; }
     if (el.hasAttribute('data-lsearch')) {
       state.ls.q = el.value;
       render();
       return;
     }
+    if (el.tagName === 'SELECT' || el.type === 'checkbox') return; // selects and checkboxes use change
     if (el.hasAttribute('data-mf') && state.mdl) { state.mdl.d[el.getAttribute('data-mf')] = el.value; return; }
-    if (el.tagName === 'SELECT') return;
+    if (el.hasAttribute('data-cf') && state.cdraft) { state.cdraft[el.getAttribute('data-cf')] = el.value; return; }
     if (el.hasAttribute('data-nc') && state.nc) { state.nc[el.getAttribute('data-nc')] = el.value; return; }
     if (el.hasAttribute('data-cm') && state.cm) { state.cm[el.getAttribute('data-cm')] = el.value; }
   }
   function onKey(e) {
     if (e.key === 'Escape' && state.modalOpen) closeModal();
   }
+  function closeModal() {
+    state.modalOpen = false;
+    state.nc = null;
+    state.cm = null;
+    state.mdl = null;
+    state.pendingRender = false;
+    modalRoot.innerHTML = '';
+    render();
+  }
+  function showModal(inner) {
+    modalRoot.innerHTML = '<div class="modal-back"><div class="modal' + (/modal-wide/.test(inner) ? ' modal-wide' : '') + '" role="dialog" aria-modal="true">' + inner + '</div></div>';
+  }
+
+  /* ---------- service levels (Settings, worker side only) ----------
+   * Edits live in state.sd so a live re-render (other tab, 30 s timer) does not wipe them.
+   * A section draft is dropped after its save succeeds; a failed save keeps the input and shows the store's message.
+   */
+  var SEVS = ['A', 'B', 'C', 'D'];
+  var DAY_ORDER = [1, 2, 3, 4, 5, 6, 0];          // Monday first
+  var PAUSE_OPTIONS = ['Open', 'Waiting on customer', 'Waiting on Microsoft'];
+  function freshSd() { return { plans: {}, def: null, sev: null, bus: null, clock: null, resetErr: '' }; }
+  function fieldHelp(f) {
+    if (f.key === 'plan') return 'Plan name, one of: ' + Desk.PLANS.join(', ') + '. Default: ' + Desk.settings().defaultPlan + '.';
+    return f.help || '';
+  }
+  function bdMinutes() { return (Desk.BUSINESS.endHour - Desk.BUSINESS.startHour) * 60; }
+  function unitFactor(u) { return u === 'bd' ? bdMinutes() : u === 'h' ? 60 : 1; }
+  /** Largest unit that divides the minutes evenly; business days only for business-hours coverage. */
+  function pickUnit(mins, cov) {
+    var bd = bdMinutes();
+    if (cov !== '24x7' && bd > 0 && mins > 0 && mins % bd === 0) return { v: mins / bd, u: 'bd' };
+    if (mins > 0 && mins % 60 === 0) return { v: mins / 60, u: 'h' };
+    return { v: mins, u: 'min' };
+  }
+  function toMinutes(v, u, cov) {
+    var n = parseFloat(v);
+    if (isNaN(n) || (u === 'bd' && cov === '24x7')) return NaN;
+    return Math.round(n * unitFactor(u));
+  }
+  function numText(x) { return String(Math.round(x * 100) / 100); }
+  function unitPairs(cov) {
+    var p = [['min', 'minutes'], ['h', 'hours']];
+    if (cov !== '24x7') p.push(['bd', 'business days']);
+    return p;
+  }
+  function keyFor(plan, f, s) { return 'sp|' + plan + '|' + f + '|' + (s || ''); }
+  function sdErr(msg) { return msg ? '<div class="notice bad">' + E(msg) + '</div>' : ''; }
+  function section(title, body, head) {
+    return '<section class="card set-sec"><div class="card-h"><h3>' + E(title) + '</h3><span class="spacer"></span>' + (head || '') +
+      '</div><div class="card-b stack">' + body + '</div></section>';
+  }
+  function saveRow(action, label) {
+    return '<div class="row"><span class="spacer"></span><button class="btn primary" data-action="' + action + '">' + E(label) + '</button></div>';
+  }
+  function cardBox(title, body) {
+    return '<div class="card"><div class="card-h"><h3>' + E(title) + '</h3></div><div class="card-b">' + body + '</div></div>';
+  }
+
+  function planDraft(name) {
+    var sd = state.sd;
+    if (!sd.plans[name]) {
+      var p = Desk.settings().plans[name];
+      if (!p) return null;
+      var rows = {};
+      SEVS.forEach(function (s) {
+        var t = p[s], cov = t.cov === '24x7' ? '24x7' : 'business', r = pickUnit(t.response, cov), q = pickUnit(t.resolution, cov);
+        rows[s] = { rv: numText(r.v), ru: r.u, sv: numText(q.v), su: q.u, cov: cov };
+      });
+      sd.plans[name] = { name: name, rows: rows, err: '' };
+    }
+    return sd.plans[name];
+  }
+  function sevDraft() {
+    if (!state.sd.sev) {
+      var rows = {};
+      SEVS.forEach(function (s) { rows[s] = { label: Desk.SEVERITIES[s].label, desc: Desk.SEVERITIES[s].desc || '' }; });
+      state.sd.sev = { rows: rows, err: '' };
+    }
+    return state.sd.sev;
+  }
+  function busDraft() {
+    if (!state.sd.bus) state.sd.bus = { start: String(Desk.BUSINESS.startHour), end: String(Desk.BUSINESS.endHour), days: Desk.BUSINESS.days.slice(), err: '' };
+    return state.sd.bus;
+  }
+  function clockDraft() {
+    if (!state.sd.clock) state.sd.clock = { warn: String(Math.round(Desk.WARN_AT * 100)), pause: Desk.PAUSE_STATUSES.slice(), err: '' };
+    return state.sd.clock;
+  }
+  function defDraft() {
+    if (!state.sd.def) state.sd.def = { plan: Desk.settings().defaultPlan, err: '' };
+    return state.sd.def;
+  }
+
+  function sdInput(el) {
+    var f = el.getAttribute('data-sd'), sev = el.getAttribute('data-sev');
+    if (f === 'name') {
+      var nd = planDraft(el.getAttribute('data-plan'));
+      if (nd) nd.name = el.value;
+    } else if (f === 'resp' || f === 'res') {
+      var pd = planDraft(el.getAttribute('data-plan'));
+      if (pd && pd.rows[sev]) { if (f === 'resp') pd.rows[sev].rv = el.value; else pd.rows[sev].sv = el.value; }
+    } else if (f === 'sevlabel') sevDraft().rows[sev].label = el.value;
+    else if (f === 'sevdesc') sevDraft().rows[sev].desc = el.value;
+    else if (f === 'warn') clockDraft().warn = el.value;
+  }
+  /** Changing the unit keeps the duration: the number is converted into the new unit. */
+  function sdUnitChange(el) {
+    var d = planDraft(el.getAttribute('data-plan')), r = d && d.rows[el.getAttribute('data-sev')];
+    if (!r) return;
+    var res = el.getAttribute('data-sd') === 'res', vk = res ? 'sv' : 'rv', uk = res ? 'su' : 'ru';
+    var mins = toMinutes(r[vk], r[uk], r.cov);
+    if (!isNaN(mins)) r[vk] = numText(mins / unitFactor(el.value));
+    r[uk] = el.value;
+    d.err = '';
+    render();
+  }
+  function sdCovChange(el) {
+    var d = planDraft(el.getAttribute('data-plan')), r = d && d.rows[el.getAttribute('data-sev')];
+    if (!r) return;
+    var cov = el.value === '24x7' ? '24x7' : 'business';
+    var rm = toMinutes(r.rv, r.ru, r.cov), sm = toMinutes(r.sv, r.su, r.cov);
+    r.cov = cov;
+    if (!isNaN(rm)) { var a = pickUnit(rm, cov); r.rv = numText(a.v); r.ru = a.u; }
+    if (!isNaN(sm)) { var b = pickUnit(sm, cov); r.sv = numText(b.v); r.su = b.u; }
+    if (cov === '24x7') { if (r.ru === 'bd') r.ru = 'h'; if (r.su === 'bd') r.su = 'h'; }
+    d.err = '';
+    render();
+  }
+  function sdSaveSettings(draft, patch, okMsg, onOk) {
+    try {
+      Desk.saveSlaSettings(patch, agentActor());
+      draft.err = '';
+      onOk();
+      toast(okMsg);
+    } catch (err) { draft.err = err.message; }
+    render();
+  }
+  function sdPlanSave(oldName) {
+    var d = planDraft(oldName);
+    if (!d) return;
+    var targets = {};
+    SEVS.forEach(function (s) {
+      var r = d.rows[s];
+      targets[s] = { response: toMinutes(r.rv, r.ru, r.cov), resolution: toMinutes(r.sv, r.su, r.cov), cov: r.cov };
+    });
+    try {
+      Desk.savePlan(oldName, d.name, targets, agentActor());
+      delete state.sd.plans[oldName];
+      toast('Plan saved');
+    } catch (err) { d.err = err.message; }
+    render();
+  }
+  function sdPlanDelete(name) {
+    if (Desk.customersOnPlan(name).length) { openMdl('delplan', null, { name: name }); return; }
+    Desk.confirm('Delete the plan "' + name + '"? No customer uses it.', 'Delete plan', function () {
+      try { Desk.removePlan(name, null, agentActor()); toast('Plan deleted'); }
+      catch (err) { if (state.sd.plans[name]) state.sd.plans[name].err = err.message; }
+      render();
+    });
+  }
+
+  function timeCell(plan, s, f, label, val, unit, cov) {
+    var P = E(plan);
+    return '<span class="pair"><input type="number" min="0" step="any" data-sd="' + f + '" data-plan="' + P + '" data-sev="' + s +
+      '" data-keep="' + E(keyFor(plan, f, s)) + '" value="' + E(val) + '" aria-label="' + E(label) + ' for severity ' + s + '">' +
+      select('data-change="sd-unit" data-sd="' + f + '" data-plan="' + P + '" data-sev="' + s + '" aria-label="' + E(label) + ' unit for severity ' + s + '"',
+        unitPairs(cov), unit) + '</span>';
+  }
+  function planCard(name) {
+    var d = planDraft(name), used = Desk.customersOnPlan(name), P = E(name);
+    var rows = SEVS.map(function (s) {
+      var r = d.rows[s], sev = Desk.SEVERITIES[s];
+      return '<tr><td><span class="row"><span class="sev ' + s + '">' + s + '</span><span>' + E(sev.label) + '</span></span></td>' +
+        '<td>' + timeCell(name, s, 'resp', 'First response', r.rv, r.ru, r.cov) + '</td>' +
+        '<td>' + timeCell(name, s, 'res', 'Resolution', r.sv, r.su, r.cov) + '</td>' +
+        '<td>' + select('data-change="sd-cov" data-plan="' + P + '" data-sev="' + s + '" data-keep="' + E(keyFor(name, 'cov', s)) +
+          '" aria-label="Coverage for severity ' + s + '"', [['business', 'Business hours'], ['24x7', '24x7']], r.cov) + '</td></tr>';
+    }).join('');
+    var usedTxt = used.length ? used.map(function (c) { return ref('#/customer/' + c.id, c.name); }).join(', ') : 'no customer';
+    return '<div class="plan-box">' +
+      '<div class="plan-h"><strong>' + E(name) + '</strong></div>' +
+      '<label class="field"><span>Plan name</span><input type="text" data-sd="name" data-plan="' + P + '" data-keep="' + E(keyFor(name, 'name', '')) +
+        '" value="' + E(d.name) + '" aria-label="Plan name"></label>' +
+      '<div class="tbl-wrap"><table class="tbl list-tbl sla-edit"><thead><tr><th>Severity</th><th>First response</th><th>Resolution</th><th>Coverage</th></tr></thead><tbody>' +
+        rows + '</tbody></table></div>' +
+      sdErr(d.err) +
+      '<div class="small muted">Used by ' + used.length + (used.length === 1 ? ' customer' : ' customers') + ': ' + usedTxt + '</div>' +
+      '<div class="row wrap"><button class="btn primary" data-action="sd-plan-save" data-plan="' + P + '">Save plan</button><span class="spacer"></span>' +
+        '<button class="btn danger" data-action="sd-plan-delete" data-plan="' + P + '">Delete plan</button></div>' +
+    '</div>';
+  }
+  function plansCard() {
+    var dd = defDraft();
+    var top = '<div class="row wrap"><label class="field"><span>Default plan for new customers</span>' +
+      select('data-change="sd-def" data-keep="sd|def" aria-label="Default plan for new customers"', Desk.PLANS.map(function (p) { return [p, p]; }), dd.plan) +
+      '</label><button class="btn" data-action="sd-def-save">Save default</button></div>' + sdErr(dd.err);
+    return section('Service plans', top + Desk.PLANS.map(planCard).join(''), '<button class="btn sm primary" data-action="sd-plan-add">Add plan</button>');
+  }
+  function severityCard() {
+    var sv = sevDraft();
+    var rows = SEVS.map(function (s) {
+      var r = sv.rows[s];
+      return '<tr><td><span class="sev ' + s + '">' + s + '</span></td>' +
+        '<td><input type="text" data-sd="sevlabel" data-sev="' + s + '" data-keep="sv|label|' + s + '" value="' + E(r.label) + '" aria-label="Name for severity ' + s + '"></td>' +
+        '<td><textarea data-sd="sevdesc" data-sev="' + s + '" data-keep="sv|desc|' + s + '" rows="2" aria-label="Description for severity ' + s + '">' + E(r.desc) + '</textarea></td></tr>';
+    }).join('');
+    return section('Severity names', '<div class="tbl-wrap"><table class="tbl list-tbl"><thead><tr><th>Severity</th><th>Name</th><th>Description</th></tr></thead><tbody>' +
+      rows + '</tbody></table></div>' + sdErr(sv.err) + saveRow('sd-sev-save', 'Save names'));
+  }
+  function businessCard() {
+    var b = busDraft(), startPairs = [], endPairs = [];
+    for (var h = 0; h <= 24; h++) {
+      if (h <= 23) startPairs.push([String(h), pad(h) + ':00']);
+      if (h >= 1) endPairs.push([String(h), pad(h) + ':00']);
+    }
+    var days = DAY_ORDER.map(function (d) {
+      return '<label class="check"><input type="checkbox" data-change="sd-bus-day" data-day="' + d + '" data-keep="bz|day|' + d + '"' +
+        (b.days.indexOf(d) !== -1 ? ' checked' : '') + '> ' + E(DAYN[d]) + '</label>';
+    }).join('');
+    return section('Business hours', '<div class="row wrap">' +
+      '<label class="field"><span>Start of business day</span>' + select('data-change="sd-bus-start" data-keep="bz|start" aria-label="Start of business day"', startPairs, b.start) + '</label>' +
+      '<label class="field"><span>End of business day</span>' + select('data-change="sd-bus-end" data-keep="bz|end" aria-label="End of business day"', endPairs, b.end) + '</label></div>' +
+      '<div class="stack-xs"><span class="small muted">Business days</span><div class="row wrap">' + days + '</div></div>' +
+      '<div class="hint">Changing business hours recalculates all open business-hours clocks immediately.</div>' +
+      sdErr(b.err) + saveRow('sd-bus-save', 'Save business hours'));
+  }
+  function clockCard() {
+    var c = clockDraft();
+    var pauses = PAUSE_OPTIONS.map(function (st) {
+      return '<label class="check"><input type="checkbox" data-change="sd-pause" data-val="' + E(st) + '" data-keep="ck|pause|' + E(st) + '"' +
+        (c.pause.indexOf(st) !== -1 ? ' checked' : '') + '> ' + E(st) + '</label>';
+    }).join('');
+    return section('Clock behaviour', '<label class="field"><span>Warning threshold (%)</span>' +
+      '<input type="number" min="50" max="95" step="1" data-sd="warn" data-keep="ck|warn" value="' + E(c.warn) + '" aria-label="Warning threshold in percent"></label>' +
+      '<div class="hint">The SLA turns to \'at risk\' when this share of the time is used</div>' +
+      '<div class="stack-xs"><span class="small muted">Statuses that pause the resolution clock</span><div class="row wrap">' + pauses + '</div></div>' +
+      sdErr(c.err) + saveRow('sd-clock-save', 'Save clock settings'));
+  }
+  function resetCard() {
+    return section('Reset', '<div class="hint">Restores the delivered plans, severity names, business hours and clock settings. Customers on a plan that no longer exists move to the default plan. Unsaved edits on this page are discarded.</div>' +
+      sdErr(state.sd.resetErr) + '<div class="row"><button class="btn danger" data-action="sd-reset">Reset to delivered values</button></div>');
+  }
+  function settingsTabs(on) {
+    return '<nav class="settings-tabs" aria-label="Settings">' +
+      '<a class="rtab' + (on === 'sla' ? ' on' : '') + '" href="#/settings/sla"' + (on === 'sla' ? ' aria-current="page"' : '') + '>Service levels</a>' +
+      '<a class="rtab' + (on === 'log' ? ' on' : '') + '" href="#/settings/log"' + (on === 'log' ? ' aria-current="page"' : '') + '>Change log</a></nav>';
+  }
+  function renderSettings() {
+    return '<div class="stack">' +
+      pageHead('Service levels', '<span class="spacer"></span><span class="small muted">System Settings &gt; Service levels</span>') +
+      settingsTabs('sla') +
+      '<div class="notice">These settings apply to all customers and are visible to customers in read-only form in the portal. Only service desk staff can change them.</div>' +
+      plansCard() + severityCard() + businessCard() + clockCard() + resetCard() +
+    '</div>';
+  }
+  function renderChangeLog() {
+    var log = Desk.settingsLog();
+    var rows = log.map(function (x) {
+      return '<tr><td class="nowrap">' + E(Desk.fmtDate(x.at)) + '</td><td>' + E(agentName(x.actorId)) + '</td><td>' + E(x.text) + '</td></tr>';
+    }).join('');
+    return '<div class="stack">' +
+      pageHead('Service levels', '<span class="spacer"></span><span class="small muted">System Settings &gt; Change log</span>') +
+      settingsTabs('log') +
+      listShell({ title: 'Change log – service levels', shown: log.length, total: log.length, search: null, filters: '', actions: '',
+        crumb: ['System Settings', 'Service levels', 'Newest first'], head: '<tr><th>When</th><th>Who</th><th>Change</th></tr>', body: rows, colspan: 3 }) +
+    '</div>';
+  }
+  function bizText() {
+    var b = Desk.BUSINESS, days = b.days.slice().sort(function (x, y) { return DAY_ORDER.indexOf(x) - DAY_ORDER.indexOf(y); });
+    return days.map(function (d) { return DAYN[d]; }).join(', ') + ' ' + pad(b.startHour) + ':00–' + pad(b.endHour) + ':00';
+  }
+  /** Read-only SLA matrix; the editable version lives in Settings. */
+  function renderSla() {
+    var st = Desk.settings(), plans = Desk.PLANS;
+    var rows = SEVS.map(function (s) {
+      return '<tr><td><span class="row"><span class="sev ' + s + '">' + s + '</span><span>' + E(Desk.SEVERITIES[s].label) + '</span></span></td>' +
+        plans.map(function (p) {
+          var t = st.plans[p][s];
+          return '<td><div>Response <strong>' + E(Desk.fmtMinutes(t.response)) + '</strong></div>' +
+            '<div>Resolution <strong>' + E(Desk.fmtMinutes(t.resolution)) + '</strong></div>' +
+            '<div class="small muted">' + E(coverageLabel(t.cov)) + '</div></td>';
+        }).join('') + '</tr>';
+    }).join('');
+    var head = '<tr><th>Priority</th>' + plans.map(function (p) {
+      return '<th>' + E(p) + ' · ' + Desk.customersOnPlan(p).length + ' customers</th>';
+    }).join('') + '</tr>';
+    return '<div class="stack">' +
+      pageHead('SLA overview', '<span class="spacer"></span><a class="btn primary" href="#/settings/sla">Edit in Settings</a>') +
+      '<div class="notice">Read-only overview of the service level plans. Business hours: ' + E(bizText()) +
+        '. The clock turns at risk at ' + Math.round(Desk.WARN_AT * 100) + '% of the time used.</div>' +
+      '<section class="list"><div class="tbl-wrap"><table class="tbl list-tbl"><thead>' + head + '</thead><tbody>' + rows + '</tbody></table></div></section>' +
+    '</div>';
+  }
+  function renderReports() {
+    var db = Desk.db();
+    var queues = db.teams.concat(Desk.BUSINESS_QUEUES.filter(function (q) { return db.teams.indexOf(q) === -1; }));
+    var qRows = queues.map(function (q) { return { label: q, value: db.emails.filter(function (e) { return e.queue === q; }).length }; });
+    var sRows = Desk.EMAIL_STATUSES.map(function (s) { return { label: s, value: db.emails.filter(function (e) { return e.status === s; }).length }; });
+    var tRows = Desk.STATUSES.map(function (s) { return { label: s, value: db.tickets.filter(function (t) { return t.status === s; }).length }; });
+    return '<div class="stack">' +
+      pageHead('Reports – Overview', '<span class="spacer"></span><span class="small muted">Counts of all records</span>') +
+      '<div class="grid-2">' + cardBox('Emails by queue', hbars(qRows)) + cardBox('Emails by status', hbars(sRows)) + '</div>' +
+      cardBox('Tickets by state', hbars(tRows)) +
+    '</div>';
+  }
+
+  MDL.addplan = function (m) {
+    var d = m.d;
+    return '<div class="modal-h"><h2>Add plan</h2><span class="spacer"></span><span class="small">Service level plan</span></div>' +
+      '<div class="modal-b stack"><div class="form-grid">' +
+        field('Plan name *', '<input type="text" data-mf="name" value="' + E(d.name) + '" placeholder="e.g. Gold">', 'full') +
+        field('Copy targets from', select('data-change="mdl" data-mf="copyFrom" aria-label="Copy targets from"', Desk.PLANS.map(function (p) { return [p, p]; }), d.copyFrom), 'full') +
+      '</div><div class="hint">The new plan starts with the response and resolution targets of the selected plan. Adjust them and save the plan afterwards.</div>' +
+      (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') + '</div>' +
+      '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn primary" data-action="mdl-submit">Add plan</button></div>';
+  };
+  MDL.delplan = function (m) {
+    var d = m.d, users = Desk.customersOnPlan(d.name);
+    var others = Desk.PLANS.filter(function (p) { return p !== d.name; }).map(function (p) { return [p, p]; });
+    return '<div class="modal-h"><h2>Delete plan ' + E(d.name) + '</h2></div>' +
+      '<div class="modal-b stack"><div class="notice warn">' + users.length + (users.length === 1 ? ' customer uses' : ' customers use') +
+        ' this plan: ' + E(users.map(function (c) { return c.name; }).join(', ')) + '. Choose the plan they should move to.</div>' +
+      field('Move customers to', select('data-change="mdl" data-mf="moveTo" aria-label="Move customers to"', others, d.moveTo)) +
+      (m.error ? '<div class="notice bad">' + E(m.error) + '</div>' : '') + '</div>' +
+      '<div class="modal-f"><button class="btn" data-action="modal-close">Cancel</button><button class="btn danger" data-action="mdl-submit">Delete plan</button></div>';
+  };
 
   /* ---------- init ---------- */
   function init() {
@@ -1704,7 +2705,6 @@
     document.addEventListener('change', onChange);
     document.addEventListener('input', onInput);
     document.addEventListener('keydown', onKey);
-
     navFilterEl.setAttribute('data-input', 'navfilter');
 
     gs.addEventListener('input', showSearch);
