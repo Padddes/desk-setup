@@ -361,7 +361,7 @@
       from: { name: (raw.from && raw.from.name) || addr, address: addr }, subject: raw.subject || '(no subject)', body: raw.body || '',
       contactId: contact ? contact.id : null, customerId: cust ? cust.id : null, authorized: contact ? !!contact.authorized : null,
       status: 'New', queue: 'Service Desk', suggestedQueue: Desk.suggestQueue(raw.subject, raw.body),
-      assigneeId: null, ticketId: null, mentionsTicketId: null, unread: true, replies: [], history: []
+      assigneeId: null, ticketId: null, mentionsTicketId: null, unread: true, replies: [], history: [], messageId: raw.messageId || null
     };
     log(e, 'system', null, 'Email received in ' + e.mailbox + (contact ? ' – sender matched to ' + contact.name + (contact.authorized ? ' (authorized contact)' : ' (not authorized)')
       : cust ? ' – sender domain matched to ' + cust.name + ', person unknown' : ' – unknown sender'), at);

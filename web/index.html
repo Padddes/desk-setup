@@ -10,28 +10,31 @@
 <link rel="stylesheet" href="css/base.css">
 <style>
   body { display: flex; flex-direction: column; }
-  header { background: var(--ink); color: #fff; padding: 0 16px; display: flex; align-items: stretch; gap: 14px; flex: none; flex-wrap: wrap; border-bottom: 4px solid var(--mark); }
-  header h1 { font-size: 20px; letter-spacing: .06em; text-transform: uppercase; white-space: nowrap; align-self: center; padding: 10px 0; }
-  header .badge { align-self: center; color: #a9bbbd; } header .badge.ok { background: none; color: var(--mark); }
+  header { background: var(--chrome); color: #fff; padding: 0 14px; display: flex; align-items: stretch; gap: 14px; flex: none; flex-wrap: wrap; min-height: 46px; }
+  header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; align-self: center; display: flex; align-items: center; gap: 9px; }
+  header h1::before { content: ''; width: 12px; height: 12px; border-radius: 50%; background: var(--accent-bright); }
+  header .badge { align-self: center; background: var(--chrome-3); color: var(--chrome-text); } header .badge.ok { background: var(--accent); color: #fff; }
   header nav { display: flex; flex-wrap: wrap; }
-  header nav .btn { border: 0; border-radius: 0; background: none; color: #a9bbbd; padding: 0 14px; min-height: 44px; font: 500 16.5px/1 var(--display); letter-spacing: .06em; text-transform: uppercase; }
-  header nav .btn:hover { background: rgba(255, 255, 255, .08); color: #fff; }
-  header nav .btn.on { background: var(--mark); color: var(--ink); }
-  #b-reset { align-self: center; background: none; color: #fff; border-color: #5d7074; } #b-reset:hover { background: rgba(255, 255, 255, .08); }
+  header nav .btn { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--chrome-text); padding: 0 14px; min-height: 46px; }
+  header nav .btn:hover { background: var(--chrome-2); color: #fff; }
+  header nav .btn.on { color: #fff; border-bottom-color: var(--accent-bright); font-weight: 600; }
+  #b-reset { align-self: center; background: none; color: var(--chrome-text); border-color: var(--chrome-3); } #b-reset:hover { background: var(--chrome-2); color: #fff; }
   #launch { flex: 1; overflow: auto; }
-  #launch .inner { max-width: 1000px; margin: 0 auto; padding: 40px 20px; }
-  #launch h1 { font-size: 52px; text-transform: uppercase; letter-spacing: .01em; }
-  #launch .lede { max-width: 62ch; font-size: 16px; color: var(--muted); margin: 10px 0 0; }
-  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0; margin: 28px 0; border: 1px solid var(--ink); border-top-width: 2px; background: var(--surface); }
-  .tile { display: block; padding: 20px 22px 22px; color: inherit; text-align: left; font: inherit; cursor: pointer; border: 0; border-right: 1px solid var(--border-strong); border-radius: 0; background: none; }
-  .tile:last-child { border-right: 0; } .tile:hover { background: var(--mark-soft); }
-  .tile .no { font: 500 11px/1 var(--mono); color: var(--muted); letter-spacing: .08em; }
-  .tile h2 { margin: 8px 0 6px; font-size: 26px; text-transform: uppercase; letter-spacing: .03em; }
-  ol { padding-left: 20px; margin: 0; max-width: 78ch; } ol li { margin: 7px 0; } ol li::marker { font: 500 12px var(--mono); color: var(--muted); }
+  #launch .hero { background: linear-gradient(180deg, var(--chrome-2), var(--chrome)); color: #fff; padding: 40px 20px 72px; }
+  #launch .hero > div, #launch .inner { max-width: 1000px; margin: 0 auto; }
+  #launch h1 { font-size: 32px; font-weight: 600; }
+  #launch .lede { max-width: 66ch; font-size: 16px; color: var(--chrome-text); margin: 10px 0 0; }
+  #launch .inner { padding: 0 20px 40px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin: -44px 0 24px; }
+  .tile { display: block; padding: 18px 20px 20px; color: inherit; text-align: left; font: inherit; cursor: pointer; background: var(--surface); border: 1px solid var(--border); border-top: 3px solid var(--accent); border-radius: var(--radius); box-shadow: var(--shadow); }
+  .tile:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .tile .no { font-size: 12.5px; color: var(--muted); }
+  .tile h2 { margin: 4px 0 6px; font-size: 19px; }
+  ol { padding-left: 20px; margin: 0; max-width: 78ch; } ol li { margin: 7px 0; }
   #stage { flex: 1; display: flex; min-height: 0; }
   #stage section { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  #stage section + section { border-left: 4px solid var(--ink); }
-  #stage .cap { background: var(--surface-2); border-bottom: 1px solid var(--border-strong); padding: 4px 12px; font: 500 10.5px/1.6 var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  #stage section + section { border-left: 4px solid var(--chrome); }
+  #stage .cap { background: var(--surface-2); border-bottom: 1px solid var(--border-strong); padding: 3px 12px; font-size: 12.5px; font-weight: 600; color: var(--muted); }
   #stage .frame { flex: 1; position: relative; overflow: hidden; min-height: 0; }
   #stage iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
   body.one #stage .cap { display: none; }
@@ -52,13 +55,15 @@
   <button class="btn sm" id="b-reset">Reset demo data</button>
 </header>
 
-<div id="launch"><div class="inner">
+<div id="launch"><div class="hero"><div>
   <h1>Ticketing tool mockup</h1>
-  <p class="lede">Two user interfaces that share the same data and talk to each other live: a workspace for our engineers and a portal for customers who report problems or questions about Microsoft products.</p>
+  <p class="lede">A workspace for our engineers, a portal for customers who report problems or questions about Microsoft products, and a shared mailbox whose emails are tracked, queued and routed. All three share the same data and update each other live.</p>
+  </div></div>
+  <div class="inner">
   <div class="tiles">
-    <button class="tile" data-view="split"><span class="no">01 / BOTH SIDES</span><h2>Split view</h2>Both interfaces side by side to watch a message travel from one to the other.</button>
-    <button class="tile" data-view="agent"><span class="no">02 / OUR ENGINEERS</span><h2>Agent workspace</h2>Queues, ticket handling, internal notes, SLA timers, customers and authorized contacts, reports.</button>
-    <button class="tile" data-view="portal"><span class="no">03 / OUR CUSTOMERS</span><h2>Customer portal</h2>Authorized contacts open tickets with severity A–D, follow progress and reply to the engineer.</button>
+    <button class="tile" data-view="split"><span class="no">Both sides</span><h2>Split view</h2>Both interfaces side by side to watch a message travel from one to the other.</button>
+    <button class="tile" data-view="agent"><span class="no">For our engineers</span><h2>Agent workspace</h2>Shared mailbox, queues, ticket handling, work notes, SLA timers, customers and authorized contacts, reports.</button>
+    <button class="tile" data-view="portal"><span class="no">For our customers</span><h2>Customer portal</h2>Authorized contacts open tickets with severity A–D, follow progress and reply to the engineer.</button>
   </div>
   <div class="card"><div class="card-h"><h3>Five-minute demo</h3></div><div class="card-b">
     <ol>
@@ -69,6 +74,8 @@
       <li>Set the status to <b>Waiting on customer</b>: the resolution clock pauses. Reply from the portal and it resumes.</li>
       <li>Sign out of the portal and sign in as <b>Chloe Tran</b> (normal contact): she can read tickets but cannot open one.</li>
       <li>In the agent workspace open <b>Customers → Marigold Health Clinics</b> and authorize Chloe – the portal unlocks immediately.</li>
+      <li>Open <b>Mailbox → Service Desk queue</b>: pick up the email from Ben Whitfield and create a ticket from it. Route the licence request to <b>Sales</b> and the invoice question to the <b>account manager</b>.</li>
+      <li>Use <b>Simulate incoming email</b> with a ticket number in the subject: the reply lands in that ticket's conversation by itself.</li>
     </ol>
     <p class="muted small standalone-links">Open in separate windows: <a href="agent.html" target="_blank" rel="noopener">agent workspace</a> · <a href="portal.html" target="_blank" rel="noopener">customer portal</a></p>
   </div></div>
