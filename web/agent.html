@@ -8,45 +8,38 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;600&family=Source+Sans+3:wght@400;600;700&display=swap">
 <link rel="stylesheet" href="css/base.css">
+<script src="js/theme.js"></script>
 <link rel="stylesheet" href="css/agent.css">
 </head>
 <body>
 <div class="app">
-  <aside class="side">
-    <div class="brand">
-      <div class="logo">NW</div>
-      <div><div class="brand-name">Northwind</div><div class="brand-sub">Service Desk</div></div>
+  <header class="topbar">
+    <div class="brand"><span class="logo">NW</span><span class="brand-name">Northwind Service Desk</span></div>
+    <div class="search-wrap">
+      <input type="search" id="gsearch" placeholder="Search ticket, email, customer" autocomplete="off" aria-label="Global search">
+      <div id="gsearch-res" class="search-res hidden"></div>
     </div>
-    <nav class="nav">
-      <a href="#/dashboard" data-nav="dashboard">Dashboard</a>
-      <a href="#/tickets" data-nav="tickets">Tickets</a>
-      <a href="#/customers" data-nav="customers">Customers</a>
-      <a href="#/sla" data-nav="sla">SLA policies</a>
-      <a href="#/reports" data-nav="reports">Reports</a>
-    </nav>
+    <span class="spacer"></span>
+    <button class="btn primary" data-action="new-ticket">+ New</button>
+    <label class="agent-switch">Agent
+      <select id="agent-switch" data-change="agent" aria-label="Agent"></select>
+    </label>
+    <a class="btn ghost-dark" href="portal.html" target="_blank" rel="noopener">Customer portal</a>
+    <button class="btn ghost-dark" data-appearance>Appearance</button>
+    <button class="btn ghost-dark danger-dark" data-action="reset-demo">Reset demo data</button>
+  </header>
+  <aside class="side">
+    <div class="nav-filter"><input type="search" id="nav-filter" placeholder="Filter navigator" aria-label="Filter navigator" autocomplete="off"></div>
+    <nav id="nav" class="nav" aria-label="Application navigator"></nav>
     <div class="side-foot">Signed in as<br><strong id="side-agent">–</strong></div>
   </aside>
-  <div class="main">
-    <header class="topbar">
-      <div class="search-wrap">
-        <input type="search" id="gsearch" placeholder="Search ticket ID, title or customer" autocomplete="off">
-        <div id="gsearch-res" class="search-res hidden"></div>
-      </div>
-      <span class="spacer"></span>
-      <button class="btn primary" data-action="new-ticket">+ New ticket</button>
-      <label class="agent-switch">Agent
-        <select id="agent-switch" data-change="agent"></select>
-      </label>
-      <a class="btn ghost" href="portal.html" target="_blank" rel="noopener">Open customer portal</a>
-      <button class="btn ghost danger" data-action="reset-demo">Reset demo data</button>
-    </header>
-    <main id="view" class="view"></main>
-  </div>
+  <main id="view" class="view"></main>
 </div>
 <div id="modal-root"></div>
 <div id="toasts"></div>
 <script src="js/catalog.js"></script>
 <script src="js/store.js"></script>
+<script src="js/import.js"></script>
 <script src="js/agent.js"></script>
 </body>
 </html>

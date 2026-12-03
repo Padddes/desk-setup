@@ -72,7 +72,25 @@
       db.customers.forEach(function (c) { if (c.tenant) db.tenants.push({ id: 'tn-' + c.id, customerId: c.id, name: c.name, tenantId: '', primaryDomain: c.tenant, domains: [], relationship: 'CSP', notes: '' }); });
     }
     ['Sales', 'Account Management'].forEach(function (q) { if (db.teams.indexOf(q) === -1) db.teams.push(q); });
+    if (!db.settings) db.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+    if (!db.settingsLog) db.settingsLog = [];
+    if (appliedDb !== db) { applySettings(db.settings); appliedDb = db; }
     return db;
+  }
+  /* Service-level settings live in the data set (db.settings) so every user sees the same values. The objects
+   * Desk.SLA_PLANS, Desk.SEVERITIES, Desk.BUSINESS, Desk.PAUSE_STATUSES and Desk.WARN_AT are kept in step with them. */
+  var DEFAULT_SETTINGS = { plans: Desk.SLA_PLANS, defaultPlan: 'Standard', severities: Desk.SEVERITIES, business: Desk.BUSINESS, warnAt: Desk.WARN_AT, pauseStatuses: Desk.PAUSE_STATUSES };
+  DEFAULT_SETTINGS = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  var appliedDb = null;
+  function refill(target, source) { Object.keys(target).forEach(function (k) { delete target[k]; }); Object.keys(source).forEach(function (k) { target[k] = source[k]; }); }
+  function applySettings(st) {
+    refill(Desk.SLA_PLANS, st.plans);
+    ['A', 'B', 'C', 'D'].forEach(function (k) { Desk.SEVERITIES[k].label = st.severities[k].label; Desk.SEVERITIES[k].desc = st.severities[k].desc; });
+    Desk.BUSINESS.startHour = st.business.startHour; Desk.BUSINESS.endHour = st.business.endHour; Desk.BUSINESS.days = st.business.days.slice();
+    Desk.WARN_AT = st.warnAt;
+    try { document.documentElement.style.setProperty('--warn-at', Math.round(st.warnAt * 100) + '%'); } catch (e) { /* no DOM */ }
+    Desk.PAUSE_STATUSES.length = 0; st.pauseStatuses.forEach(function (x) { Desk.PAUSE_STATUSES.push(x); });
+    if (Desk.PLANS) { Desk.PLANS.length = 0; Object.keys(st.plans).forEach(function (x) { Desk.PLANS.push(x); }); }
   }
   function save() {
     var json = JSON.stringify(cache);
@@ -111,7 +129,7 @@
   /** Subscribe to any data change (local or from the other GUI). Returns an unsubscribe fn. */
   Desk.subscribe = function (fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (l) { return l !== fn; }); }; };
   Desk.db = function () { return load(); };
-  Desk.reset = function () { cache = seed(); save(); };
+  Desk.reset = function () { cache = seed(); normalize(cache); save(); };
 
   /* ---------- sessions (who is "logged in" in each GUI) ---------- */
   Desk.session = {
@@ -170,7 +188,7 @@
   /* ---------- SLA engine ---------- */
   Desk.slaTargets = function (ticket) {
     var cust = Desk.customer(ticket.customerId);
-    var plan = Desk.SLA_PLANS[(cust && cust.plan) || 'Standard'];
+    var plan = Desk.SLA_PLANS[cust && cust.plan] || Desk.SLA_PLANS[load().settings.defaultPlan] || Desk.SLA_PLANS[Object.keys(Desk.SLA_PLANS)[0]];
     return plan[ticket.severity];
   };
   function clock(start, targetMs, cov, stoppedAt, pausedMs, isPaused, now) {
@@ -530,7 +548,7 @@
     }
     function newCustomer(r) {
       var max = 1000; db.customers.forEach(function (x) { var m = /(\d+)$/.exec(x.number || ''); if (m) max = Math.max(max, +m[1]); });
-      var c = { id: uid('cu'), number: r.customerNumber || 'K-' + (max + 1), name: r.customerName || r.name, plan: Desk.SLA_PLANS[r.plan] ? r.plan : 'Standard',
+      var c = { id: uid('cu'), number: r.customerNumber || 'K-' + (max + 1), name: r.customerName || r.name, plan: Desk.SLA_PLANS[r.plan] ? r.plan : db.settings.defaultPlan,
         accountManagerId: null, country: r.country || '', notes: r.notes || '', active: true };
       db.customers.push(c); res.created++; return c;
     }
@@ -597,6 +615,91 @@
     var d = new Date(s); return isNaN(d) ? s : d.toISOString().slice(0, 10);
   }
 
+  /* ---------- service-level settings (worker side only) ----------
+   * Changed in the agent workspace under Settings. The customer portal only reads them.
+   * Every mutation requires actor.type === 'agent' and is written to db.settingsLog.
+   * In production this check must run on the server and be limited to an admin role.
+   */
+  function staff(actor) { if (!actor || actor.type !== 'agent' || !Desk.agent(actor.id)) throw new Error('Only service desk staff can change settings.'); }
+  function slog(actor, text) { var db = load(); db.settingsLog.unshift({ at: Date.now(), actorId: actor.id, text: text }); if (db.settingsLog.length > 200) db.settingsLog.length = 200; }
+  function done() { applySettings(load().settings); save(); }
+  function cleanTargets(t) {
+    var out = {};
+    ['A', 'B', 'C', 'D'].forEach(function (k) {
+      var x = (t && t[k]) || {}, resp = Math.round(Number(x.response)), res = Math.round(Number(x.resolution));
+      if (!(resp > 0) || !(res > 0)) throw new Error('Severity ' + k + ': response and resolution time must be greater than zero.');
+      if (res < resp) throw new Error('Severity ' + k + ': the resolution time cannot be shorter than the response time.');
+      out[k] = { response: resp, resolution: res, cov: x.cov === '24x7' ? '24x7' : 'business' };
+    });
+    return out;
+  }
+  Desk.settings = function () { return load().settings; };
+  Desk.settingsLog = function () { return load().settingsLog; };
+  Desk.customersOnPlan = function (name) { return load().customers.filter(function (c) { return c.plan === name; }); };
+  /** Create (oldName null) or change a service plan. targets: { A:{response, resolution (minutes), cov:'24x7'|'business'}, B.., C.., D.. }. Renaming moves its customers along. */
+  Desk.savePlan = function (oldName, name, targets, actor) {
+    staff(actor);
+    var st = load().settings; name = String(name || '').trim();
+    if (!name) throw new Error('The plan needs a name.');
+    if (name !== oldName && st.plans[name]) throw new Error('A plan called "' + name + '" already exists.');
+    if (oldName && !st.plans[oldName]) throw new Error('Plan "' + oldName + '" does not exist.');
+    var clean = cleanTargets(targets), plans = {};
+    if (!oldName) { st.plans[name] = clean; slog(actor, 'Plan "' + name + '" created'); return done(); }
+    Object.keys(st.plans).forEach(function (k) { plans[k === oldName ? name : k] = k === oldName ? clean : st.plans[k]; }); // keeps the order
+    var before = JSON.stringify(st.plans[oldName]); st.plans = plans;
+    if (name !== oldName) {
+      load().customers.forEach(function (c) { if (c.plan === oldName) c.plan = name; });
+      if (st.defaultPlan === oldName) st.defaultPlan = name;
+      slog(actor, 'Plan "' + oldName + '" renamed to "' + name + '"');
+    }
+    if (before !== JSON.stringify(clean)) slog(actor, 'Targets of plan "' + name + '" changed');
+    done();
+  };
+  /** Delete a plan. Its customers move to `moveTo` (required when the plan is in use). */
+  Desk.removePlan = function (name, moveTo, actor) {
+    staff(actor);
+    var st = load().settings, users = Desk.customersOnPlan(name);
+    if (!st.plans[name]) return;
+    if (Object.keys(st.plans).length === 1) throw new Error('At least one plan must remain.');
+    if (users.length && (!moveTo || !st.plans[moveTo] || moveTo === name)) throw new Error(users.length + ' customer(s) use this plan. Choose the plan they should move to.');
+    users.forEach(function (c) { c.plan = moveTo; });
+    delete st.plans[name];
+    if (st.defaultPlan === name) st.defaultPlan = moveTo && st.plans[moveTo] ? moveTo : Object.keys(st.plans)[0];
+    slog(actor, 'Plan "' + name + '" deleted' + (users.length ? ', ' + users.length + ' customer(s) moved to "' + moveTo + '"' : ''));
+    done();
+  };
+  /** patch may contain: defaultPlan, severities {A:{label,desc},..}, business {startHour,endHour,days[0-6]}, warnAt (0.5-0.95), pauseStatuses [..]. */
+  Desk.saveSlaSettings = function (patch, actor) {
+    staff(actor);
+    var st = load().settings, changed = [];
+    if (patch.defaultPlan && patch.defaultPlan !== st.defaultPlan) { if (!st.plans[patch.defaultPlan]) throw new Error('Unknown plan.'); st.defaultPlan = patch.defaultPlan; changed.push('default plan'); }
+    if (patch.severities) {
+      ['A', 'B', 'C', 'D'].forEach(function (k) {
+        var x = patch.severities[k]; if (!x) return;
+        if (!String(x.label || '').trim()) throw new Error('Severity ' + k + ' needs a name.');
+        st.severities[k].label = String(x.label).trim(); st.severities[k].desc = String(x.desc || '').trim();
+      });
+      changed.push('severity names');
+    }
+    if (patch.business) {
+      var b = patch.business, s0 = Math.round(Number(b.startHour)), e0 = Math.round(Number(b.endHour)), days = (b.days || []).map(Number).filter(function (d) { return d >= 0 && d <= 6; });
+      if (!(s0 >= 0 && e0 <= 24 && e0 > s0)) throw new Error('Business hours must end after they start.');
+      if (!days.length) throw new Error('Choose at least one business day.');
+      st.business = { startHour: s0, endHour: e0, days: days.sort() }; changed.push('business hours');
+    }
+    if (patch.warnAt != null) { var w = Number(patch.warnAt); if (!(w >= 0.5 && w <= 0.95)) throw new Error('The warning threshold must be between 50% and 95%.'); st.warnAt = w; changed.push('warning threshold'); }
+    if (patch.pauseStatuses) { st.pauseStatuses = patch.pauseStatuses.filter(function (x) { return Desk.STATUSES.indexOf(x) !== -1 && x !== 'Resolved' && x !== 'Closed' && x !== 'New'; }); changed.push('statuses that pause the clock'); }
+    if (changed.length) slog(actor, 'Changed ' + changed.join(', '));
+    done();
+  };
+  /** Back to the delivered values. Customers on a plan that no longer exists move to the default plan. */
+  Desk.resetSlaSettings = function (actor) {
+    staff(actor);
+    var db = load(); db.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+    db.customers.forEach(function (c) { if (!db.settings.plans[c.plan]) c.plan = db.settings.defaultPlan; });
+    slog(actor, 'Service-level settings reset to the delivered values'); done();
+  };
+
   /* ---------- shared mode: sync through /api/state when the site is served with the API ----------
    * Opened from disk (file://) or from a plain static host, the mockup stays in "local" mode (one browser).
    * Served by Azure Static Web Apps or tools/dev-server.js, the whole data set is one JSON document
@@ -611,7 +714,8 @@
   notify = function () { if (!quiet) _notify(); };
   ['reset', 'createTicket', 'addMessage', 'updateTicket', 'markRead', 'saveContact', 'setAuthorized', 'removeContact', 'saveCustomer',
     'receiveEmail', 'ingestInbound', 'markEmailRead', 'assignEmail', 'routeEmail', 'emailToTicket', 'linkEmail', 'replyEmail', 'closeEmail', 'reopenEmail',
-    'saveTenant', 'removeTenant', 'saveSubscription', 'removeSubscription', 'removeCustomer', 'importRecords'].forEach(function (name) {
+    'saveTenant', 'removeTenant', 'saveSubscription', 'removeSubscription', 'removeCustomer', 'importRecords',
+    'savePlan', 'removePlan', 'saveSlaSettings', 'resetSlaSettings'].forEach(function (name) {
     impl[name] = Desk[name];
     Desk[name] = function () {
       var args = Array.prototype.slice.call(arguments), copy = JSON.parse(JSON.stringify(args));

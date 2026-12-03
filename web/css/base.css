@@ -71,11 +71,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-variant-numeric: tabula
 .count { display: inline-flex; min-width: 18px; height: 18px; padding: 0 5px; align-items: center; justify-content: center; border-radius: 9px; background: var(--bad); color: #fff; font: 700 11px/1 var(--font); }
 .avatar { width: 28px; height: 28px; border-radius: 50%; background: var(--chrome-3); color: #fff; display: inline-flex; align-items: center; justify-content: center; font: 600 11px/1 var(--font); flex: none; }
 
-/* SLA gauge: add state class ok | warning | breached | met | paused. The notch marks the 75% warning threshold. */
+/* SLA gauge: add state class ok | warning | breached | met | paused. The notch marks the warning threshold (--warn-at, set from the SLA settings). */
 .sla { display: flex; flex-direction: column; gap: 3px; min-width: 120px; }
 .sla .sla-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .sla .bar { height: 6px; border-radius: 3px; overflow: hidden;
-  background: linear-gradient(90deg, transparent calc(75% - 1px), var(--muted) calc(75% - 1px), var(--muted) calc(75% + 1px), transparent calc(75% + 1px)), var(--neutral-soft); }
+  background: linear-gradient(90deg, transparent calc(var(--warn-at, 75%) - 1px), var(--muted) calc(var(--warn-at, 75%) - 1px), var(--muted) calc(var(--warn-at, 75%) + 1px), transparent calc(var(--warn-at, 75%) + 1px)), var(--neutral-soft); }
 .sla .bar > i { display: block; height: 100%; background: var(--ok); mix-blend-mode: var(--bar-blend); }
 .sla.warning .bar > i { background: var(--sev-b); } .sla.breached .bar > i { background: var(--bad); } .sla.met .bar > i { background: var(--ok); }
 .sla.paused .bar > i { background: repeating-linear-gradient(135deg, var(--faint) 0 4px, transparent 4px 8px); }
