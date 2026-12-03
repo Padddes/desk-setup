@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Northwind Service Desk – Mockup</title>
+<link rel="stylesheet" href="css/base.css">
+<style>
+  body { display: flex; flex-direction: column; }
+  header { background: #161c2b; color: #fff; padding: 10px 18px; display: flex; align-items: center; gap: 12px; flex: none; }
+  header h1 { font-size: 16px; } header .muted { color: #9aa5bd; }
+  header .btn { background: transparent; color: #fff; border-color: #3a4560; } header .btn:hover { background: #232c42; }
+  header .btn.on { background: var(--brand); border-color: var(--brand); }
+  #launch { max-width: 980px; margin: 0 auto; padding: 40px 20px; width: 100%; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 24px 0; }
+  .tile { display: block; padding: 22px; color: inherit; } .tile:hover { text-decoration: none; border-color: var(--brand); }
+  .tile h2 { margin-bottom: 6px; color: var(--brand-dark); }
+  ol { padding-left: 20px; } ol li { margin: 6px 0; }
+  #split { flex: 1; display: flex; min-height: 0; }
+  #split section { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #split section + section { border-left: 3px solid #161c2b; }
+  #split .cap { background: var(--neutral-soft); padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); display: flex; }
+  #split iframe { flex: 1; border: 0; width: 100%; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Northwind Service Desk</h1><span class="muted small">clickable mockup · no backend · data stays in your browser</span>
+  <span class="spacer"></span>
+  <button class="btn sm" id="b-home">Overview</button>
+  <button class="btn sm" id="b-split">Split view</button>
+  <button class="btn sm" id="b-reset">Reset demo data</button>
+</header>
+
+<div id="launch">
+  <h1>Ticketing tool mockup</h1>
+  <p class="muted">Two user interfaces that share the same data and talk to each other live: a workspace for our engineers and a portal for customers who report problems or questions about Microsoft products.</p>
+  <div class="tiles">
+    <a class="card tile" href="agent.html" target="_blank"><h2>Agent workspace →</h2>Queues, ticket handling, internal notes, SLA timers, customers and authorized contacts, reports.</a>
+    <a class="card tile" href="portal.html" target="_blank"><h2>Customer portal →</h2>Authorized contacts open tickets with severity A–D, follow progress and reply to the engineer.</a>
+    <a class="card tile" href="#split" id="t-split"><h2>Split view →</h2>Both interfaces side by side to watch a message travel from one to the other.</a>
+  </div>
+  <div class="card"><div class="card-h"><h3>Five-minute demo</h3></div><div class="card-b">
+    <ol>
+      <li>Open the <b>split view</b>. On the right, sign in to the portal as <b>Ben Whitfield</b> (authorized contact, Marigold Health Clinics).</li>
+      <li>Create a ticket: pick a Microsoft area, product and reason, choose a severity and see the SLA targets of the customer's plan.</li>
+      <li>On the left a notification appears. Open the ticket, assign it to yourself and send a <b>public reply</b> – the response SLA stops.</li>
+      <li>Add an <b>internal note</b>: it is visible to engineers only and never reaches the portal.</li>
+      <li>Set the status to <b>Waiting on customer</b>: the resolution clock pauses. Reply from the portal and it resumes.</li>
+      <li>Sign out of the portal and sign in as <b>Chloe Tran</b> (normal contact): she can read tickets but cannot open one.</li>
+      <li>In the agent workspace open <b>Customers → Marigold Health Clinics</b> and authorize Chloe – the portal unlocks immediately.</li>
+    </ol>
+    <p class="muted small">The full concept, data model, SLA rules and the path to a production system are described in <a href="docs/CONCEPT.md">docs/CONCEPT.md</a>.</p>
+  </div></div>
+</div>
+
+<div id="split" class="hidden">
+  <section><div class="cap">Agent workspace (our engineers)</div><iframe id="f-agent" title="Agent workspace"></iframe></section>
+  <section><div class="cap">Customer portal</div><iframe id="f-portal" title="Customer portal"></iframe></section>
+</div>
+
+<script src="js/store.js"></script>
+<script>
+  var launch = document.getElementById('launch'), split = document.getElementById('split');
+  function show() {
+    var on = location.hash === '#split';
+    launch.classList.toggle('hidden', on); split.classList.toggle('hidden', !on);
+    document.getElementById('b-split').classList.toggle('on', on);
+    document.getElementById('b-home').classList.toggle('on', !on);
+    if (on && !document.getElementById('f-agent').src) {
+      document.getElementById('f-agent').src = 'agent.html';
+      document.getElementById('f-portal').src = 'portal.html';
+    }
+  }
+  document.getElementById('b-home').onclick = function () { location.hash = ''; };
+  document.getElementById('b-split').onclick = function () { location.hash = '#split'; };
+  document.getElementById('b-reset').onclick = function () {
+    if (confirm('Reset all demo data to the initial state?')) { Desk.reset(); Desk.session.set('portal', null); location.reload(); }
+  };
+  window.addEventListener('hashchange', show); show();
+</script>
+</body>
+</html>

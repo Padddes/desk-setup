@@ -1,0 +1,349 @@
+/* ServiceDesk mockup – shared data layer (no backend).
+ * Both GUIs (agent.html, portal.html) load this file. State lives in localStorage,
+ * so two tabs / iframes see each other's changes instantly via the "storage" event.
+ * Everything is exposed on the global `Desk`. See docs/CONCEPT.md for the data model.
+ */
+(function () {
+  'use strict';
+  var KEY = 'desk.db.v1';
+  var MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+  var Desk = (window.Desk = window.Desk || {});
+
+  /* ---------- reference data ---------- */
+  Desk.SEVERITIES = {
+    A: { code: 'A', label: 'Critical', desc: 'Production down or business-critical service unavailable. No workaround.' },
+    B: { code: 'B', label: 'High', desc: 'Major functionality severely impaired. Workaround is difficult or unavailable.' },
+    C: { code: 'C', label: 'Medium', desc: 'Partial, non-critical loss of functionality. A workaround exists.' },
+    D: { code: 'D', label: 'Low', desc: 'General question, advisory or cosmetic issue. No business impact.' }
+  };
+  Desk.STATUSES = ['New', 'Open', 'Waiting on customer', 'Waiting on Microsoft', 'Resolved', 'Closed'];
+  Desk.PAUSE_STATUSES = ['Waiting on customer']; // resolution clock stops in these
+  Desk.CASE_TYPES = ['Incident / Break-fix', 'Service request', 'Question / How-to', 'Advisory / Consulting', 'Change request', 'Security incident', 'Billing / Licensing'];
+  Desk.BUSINESS = { startHour: 8, endHour: 18, days: [1, 2, 3, 4, 5] }; // Mon-Fri 08:00-18:00 local
+
+  // minutes; cov = '24x7' or 'business'
+  Desk.SLA_PLANS = {
+    Premium: {
+      A: { response: 15, resolution: 4 * 60, cov: '24x7' },
+      B: { response: 60, resolution: 8 * 60, cov: '24x7' },
+      C: { response: 4 * 60, resolution: 2 * 10 * 60, cov: 'business' },
+      D: { response: 8 * 60, resolution: 5 * 10 * 60, cov: 'business' }
+    },
+    Standard: {
+      A: { response: 30, resolution: 8 * 60, cov: '24x7' },
+      B: { response: 2 * 60, resolution: 10 * 60, cov: 'business' },
+      C: { response: 8 * 60, resolution: 3 * 10 * 60, cov: 'business' },
+      D: { response: 10 * 60, resolution: 7 * 10 * 60, cov: 'business' }
+    },
+    Basic: {
+      A: { response: 60, resolution: 10 * 60, cov: 'business' },
+      B: { response: 4 * 60, resolution: 2 * 10 * 60, cov: 'business' },
+      C: { response: 10 * 60, resolution: 5 * 10 * 60, cov: 'business' },
+      D: { response: 2 * 10 * 60, resolution: 10 * 10 * 60, cov: 'business' }
+    }
+  };
+  Desk.WARN_AT = 0.75; // SLA turns "warning" when 75% of the time is used
+
+  /* ---------- persistence + pub/sub ---------- */
+  var listeners = [];
+  var cache = null;
+  function load() {
+    if (cache) return cache;
+    try { cache = JSON.parse(localStorage.getItem(KEY)); } catch (e) { cache = null; }
+    if (!cache || !cache.tickets) { cache = seed(); localStorage.setItem(KEY, JSON.stringify(cache)); }
+    return cache;
+  }
+  function save() {
+    localStorage.setItem(KEY, JSON.stringify(cache));
+    notify();
+  }
+  function notify() { listeners.slice().forEach(function (fn) { try { fn(cache); } catch (e) { console.error(e); } }); }
+  window.addEventListener('storage', function (e) {
+    if (e.key === KEY || e.key === null) { cache = null; load(); notify(); }
+  });
+  /** Subscribe to any data change (local or from the other GUI). Returns an unsubscribe fn. */
+  Desk.subscribe = function (fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (l) { return l !== fn; }); }; };
+  Desk.db = function () { return load(); };
+  Desk.reset = function () { cache = seed(); save(); };
+
+  /* ---------- sessions (who is "logged in" in each GUI) ---------- */
+  Desk.session = {
+    get: function (side) { return localStorage.getItem('desk.session.' + side) || null; }, // side: 'agent' | 'portal'
+    set: function (side, id) { if (id) localStorage.setItem('desk.session.' + side, id); else localStorage.removeItem('desk.session.' + side); }
+  };
+
+  /* ---------- lookups ---------- */
+  function by(list, id) { for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]; return null; }
+  Desk.customer = function (id) { return by(load().customers, id); };
+  Desk.contact = function (id) { return by(load().contacts, id); };
+  Desk.agent = function (id) { return by(load().agents, id); };
+  Desk.ticket = function (id) { return by(load().tickets, id); };
+  Desk.contactsOf = function (customerId) { return load().contacts.filter(function (c) { return c.customerId === customerId; }); };
+  Desk.ticketsOf = function (customerId) { return load().tickets.filter(function (t) { return t.customerId === customerId; }); };
+  /** Only authorized contacts may open tickets. */
+  Desk.canCreateTicket = function (contactId) { var c = Desk.contact(contactId); return !!(c && c.authorized && c.active !== false); };
+  Desk.authorName = function (type, id) {
+    if (type === 'system') return 'System';
+    var p = type === 'agent' ? Desk.agent(id) : Desk.contact(id);
+    return p ? p.name : 'Unknown';
+  };
+
+  /* ---------- business-time maths ---------- */
+  function isBizDay(d) { return Desk.BUSINESS.days.indexOf(d.getDay()) !== -1; }
+  function dayWindow(d) {
+    var s = new Date(d); s.setHours(Desk.BUSINESS.startHour, 0, 0, 0);
+    var e = new Date(d); e.setHours(Desk.BUSINESS.endHour, 0, 0, 0);
+    return [s.getTime(), e.getTime()];
+  }
+  /** Elapsed ms between two timestamps within the coverage window. */
+  Desk.elapsed = function (from, to, cov) {
+    if (to <= from) return 0;
+    if (cov === '24x7') return to - from;
+    var total = 0, d = new Date(from); d.setHours(0, 0, 0, 0);
+    for (var guard = 0; d.getTime() < to && guard < 3700; guard++) {
+      if (isBizDay(d)) { var w = dayWindow(d); total += Math.max(0, Math.min(w[1], to) - Math.max(w[0], from)); }
+      d.setDate(d.getDate() + 1);
+    }
+    return total;
+  };
+  /** Timestamp reached after `ms` of coverage time has passed since `from`. */
+  Desk.addTime = function (from, ms, cov) {
+    if (cov === '24x7') return from + ms;
+    var d = new Date(from); d.setHours(0, 0, 0, 0);
+    for (var guard = 0; guard < 3700; guard++) {
+      if (isBizDay(d)) {
+        var w = dayWindow(d), s = Math.max(w[0], from), avail = w[1] - s;
+        if (avail > 0) { if (ms <= avail) return s + ms; ms -= avail; }
+      }
+      d.setDate(d.getDate() + 1);
+    }
+    return from + ms;
+  };
+
+  /* ---------- SLA engine ---------- */
+  Desk.slaTargets = function (ticket) {
+    var cust = Desk.customer(ticket.customerId);
+    var plan = Desk.SLA_PLANS[(cust && cust.plan) || 'Standard'];
+    return plan[ticket.severity];
+  };
+  function clock(start, targetMs, cov, stoppedAt, pausedMs, isPaused, now) {
+    var due = Desk.addTime(start, targetMs + pausedMs, cov);
+    var end = stoppedAt || now;
+    var used = Math.max(0, Desk.elapsed(start, end, cov) - pausedMs);
+    var pct = targetMs ? used / targetMs : 0;
+    var state;
+    if (stoppedAt) state = used <= targetMs ? 'met' : 'breached';
+    else if (used > targetMs) state = 'breached';
+    else if (isPaused) state = 'paused';
+    else state = pct >= Desk.WARN_AT ? 'warning' : 'ok';
+    return { dueAt: due, stoppedAt: stoppedAt || null, targetMs: targetMs, usedMs: used, remainingMs: targetMs - used, pct: pct, state: state, cov: cov };
+  }
+  /** Returns { response: clock, resolution: clock, targets }.  clock.state: ok | warning | breached | met | paused */
+  Desk.sla = function (ticket, now) {
+    now = now || Date.now();
+    var t = Desk.slaTargets(ticket), paused = 0, isPaused = false;
+    (ticket.pauses || []).forEach(function (p) {
+      paused += Desk.elapsed(p.from, p.to || now, t.cov);
+      if (!p.to) isPaused = true;
+    });
+    return {
+      targets: t,
+      response: clock(ticket.createdAt, t.response * MIN, t.cov, ticket.firstResponseAt, 0, false, now),
+      resolution: clock(ticket.createdAt, t.resolution * MIN, t.cov, ticket.resolvedAt, paused, isPaused, now)
+    };
+  };
+  /** Worst state of the two clocks, for list views. */
+  Desk.slaWorst = function (ticket, now) {
+    var s = Desk.sla(ticket, now), order = ['breached', 'warning', 'ok', 'paused', 'met'];
+    var a = order.indexOf(s.response.state), b = order.indexOf(s.resolution.state);
+    return order[Math.min(a, b)];
+  };
+
+  /* ---------- formatting helpers ---------- */
+  Desk.fmtDuration = function (ms) {
+    var neg = ms < 0; ms = Math.abs(ms);
+    var d = Math.floor(ms / DAY), h = Math.floor((ms % DAY) / HOUR), m = Math.floor((ms % HOUR) / MIN);
+    var s = d ? d + 'd ' + h + 'h' : h ? h + 'h ' + m + 'm' : m + 'm';
+    return (neg ? '-' : '') + s;
+  };
+  Desk.fmtMinutes = function (mins) { return Desk.fmtDuration(mins * MIN); };
+  Desk.fmtDate = function (ts) {
+    if (!ts) return '–';
+    return new Date(ts).toLocaleString(undefined, { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+  Desk.fmtAgo = function (ts) {
+    var diff = Date.now() - ts;
+    if (diff < MIN) return 'just now';
+    return Desk.fmtDuration(diff) + ' ago';
+  };
+  Desk.escape = function (s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+  };
+  Desk.initials = function (name) { return String(name || '?').split(/\s+/).map(function (p) { return p[0]; }).slice(0, 2).join('').toUpperCase(); };
+
+  /* ---------- mutations ---------- */
+  function uid(p) { return p + Math.random().toString(36).slice(2, 9); }
+  function log(ticket, actorType, actorId, text, at) {
+    ticket.history.push({ at: at || Date.now(), actorType: actorType, actorId: actorId || null, text: text });
+  }
+  function setStatus(ticket, status, at) {
+    var was = ticket.status; if (was === status) return;
+    ticket.pauses = ticket.pauses || [];
+    var open = ticket.pauses.filter(function (p) { return !p.to; })[0];
+    if (open && Desk.PAUSE_STATUSES.indexOf(status) === -1) open.to = at;
+    if (!open && Desk.PAUSE_STATUSES.indexOf(status) !== -1) ticket.pauses.push({ from: at, to: null });
+    if (status === 'Resolved' || status === 'Closed') { if (!ticket.resolvedAt) ticket.resolvedAt = at; if (status === 'Closed') ticket.closedAt = at; }
+    else { ticket.resolvedAt = null; ticket.closedAt = null; } // reopened
+    ticket.status = status;
+  }
+
+  /**
+   * Create a ticket. data: { customerId, contactId, title, description, severity, caseType,
+   * categoryId, product, reason, environment, impact }.  actor: { type:'contact'|'agent', id }.
+   * Throws if a contact without authorization tries to create one.
+   */
+  Desk.createTicket = function (data, actor) {
+    var db = load(), now = Date.now();
+    if (actor.type === 'contact' && !Desk.canCreateTicket(actor.id)) throw new Error('Only authorized contacts can create tickets.');
+    var t = {
+      id: 'CS-' + (db.nextNumber++), customerId: data.customerId, contactId: data.contactId,
+      title: data.title, description: data.description || '', severity: data.severity || 'C',
+      caseType: data.caseType || Desk.CASE_TYPES[0], categoryId: data.categoryId || '', product: data.product || '', reason: data.reason || '',
+      environment: data.environment || '', impact: data.impact || '', msCaseNumber: '',
+      status: 'New', assigneeId: null, team: data.team || 'Service Desk', source: actor.type === 'contact' ? 'Portal' : (data.source || 'Phone'),
+      createdAt: now, updatedAt: now, firstResponseAt: null, resolvedAt: null, closedAt: null,
+      pauses: [], messages: [], history: [], unreadAgent: actor.type === 'contact' ? 1 : 0, unreadCustomer: actor.type === 'agent' ? 1 : 0
+    };
+    log(t, actor.type, actor.id, 'Ticket created with severity ' + t.severity + ' via ' + t.source, now);
+    db.tickets.unshift(t); save(); return t;
+  };
+
+  /** Add a message. msg: { authorType:'agent'|'contact', authorId, body, internal:boolean }. Internal notes are never shown in the portal. */
+  Desk.addMessage = function (ticketId, msg) {
+    var t = Desk.ticket(ticketId), now = Date.now(); if (!t) return null;
+    var m = { id: uid('m'), at: now, authorType: msg.authorType, authorId: msg.authorId, body: msg.body, internal: !!msg.internal };
+    t.messages.push(m); t.updatedAt = now;
+    if (msg.authorType === 'agent' && !m.internal) {
+      if (!t.firstResponseAt) { t.firstResponseAt = now; log(t, 'system', null, 'First response sent – response SLA stopped', now); }
+      if (t.status === 'New') setStatus(t, 'Open', now);
+      t.unreadCustomer = (t.unreadCustomer || 0) + 1;
+    }
+    if (msg.authorType === 'contact') {
+      t.unreadAgent = (t.unreadAgent || 0) + 1;
+      if (t.status === 'Waiting on customer') { setStatus(t, 'Open', now); log(t, 'system', null, 'Customer replied – status set to Open, SLA clock resumed', now); }
+      if (t.status === 'Resolved') { setStatus(t, 'Open', now); log(t, 'system', null, 'Customer replied – ticket reopened', now); }
+    }
+    save(); return m;
+  };
+
+  /** Patch a ticket (status, severity, assigneeId, team, categoryId, product, reason, caseType, msCaseNumber, title ...). Writes history. */
+  Desk.updateTicket = function (ticketId, patch, actor) {
+    var t = Desk.ticket(ticketId), now = Date.now(); if (!t) return null;
+    actor = actor || { type: 'system', id: null };
+    Object.keys(patch).forEach(function (k) {
+      if (t[k] === patch[k]) return;
+      var from = t[k], to = patch[k];
+      if (k === 'status') setStatus(t, to, now);
+      else t[k] = to;
+      if (k === 'assigneeId') { from = from ? Desk.authorName('agent', from) : 'Unassigned'; to = to ? Desk.authorName('agent', to) : 'Unassigned'; }
+      log(t, actor.type, actor.id, label(k) + ' changed: ' + (from || '–') + ' → ' + (to || '–'), now);
+    });
+    t.updatedAt = now;
+    if (actor.type === 'agent') t.unreadCustomer = (t.unreadCustomer || 0) + (patch.status || patch.severity ? 1 : 0);
+    if (actor.type === 'contact') t.unreadAgent = (t.unreadAgent || 0) + 1;
+    save(); return t;
+  };
+  function label(k) { return ({ assigneeId: 'Assignee', msCaseNumber: 'Microsoft case no.', categoryId: 'Category', caseType: 'Case type' })[k] || k.charAt(0).toUpperCase() + k.slice(1); }
+
+  /** side: 'agent' | 'customer' – clears the unread counter for that side. */
+  Desk.markRead = function (ticketId, side) {
+    var t = Desk.ticket(ticketId); if (!t) return;
+    var k = side === 'agent' ? 'unreadAgent' : 'unreadCustomer';
+    if (t[k]) { t[k] = 0; save(); }
+  };
+
+  /* ---------- customer / contact administration (agent GUI) ---------- */
+  Desk.saveContact = function (c) {
+    var db = load();
+    if (c.id) Object.assign(Desk.contact(c.id), c);
+    else { c.id = uid('ct'); c.active = true; db.contacts.push(c); }
+    save(); return c;
+  };
+  Desk.setAuthorized = function (contactId, authorized) { var c = Desk.contact(contactId); if (c) { c.authorized = !!authorized; save(); } };
+  Desk.removeContact = function (contactId) { var db = load(); db.contacts = db.contacts.filter(function (c) { return c.id !== contactId; }); save(); };
+  Desk.saveCustomer = function (c) {
+    var db = load();
+    if (c.id) Object.assign(Desk.customer(c.id), c);
+    else { c.id = uid('cu'); db.customers.push(c); }
+    save(); return c;
+  };
+
+  /* ---------- seed data ---------- */
+  function seed() {
+    var now = Date.now();
+    var db = {
+      nextNumber: 10009,
+      agents: [
+        { id: 'ag1', name: 'Lena Hoffmann', email: 'lena.hoffmann@northwind-msp.example', team: 'Azure & Cloud', role: 'Senior Engineer' },
+        { id: 'ag2', name: 'Jonas Becker', email: 'jonas.becker@northwind-msp.example', team: 'Modern Workplace', role: 'Engineer' },
+        { id: 'ag3', name: 'Mira Yilmaz', email: 'mira.yilmaz@northwind-msp.example', team: 'Dynamics & Power Platform', role: 'Consultant' },
+        { id: 'ag4', name: 'Tobias Krüger', email: 'tobias.krueger@northwind-msp.example', team: 'On-Premises & Infrastructure', role: 'Engineer' },
+        { id: 'ag5', name: 'Sara Lindqvist', email: 'sara.lindqvist@northwind-msp.example', team: 'Service Desk', role: 'Team Lead' }
+      ],
+      teams: ['Service Desk', 'Azure & Cloud', 'Modern Workplace', 'Dynamics & Power Platform', 'On-Premises & Infrastructure', 'Security & Identity'],
+      customers: [
+        { id: 'cu1', name: 'Alpenblick Logistik GmbH', plan: 'Premium', tenant: 'alpenblick.example', number: 'K-1001', accountManagerId: 'ag5', notes: '24x7 contract. SAP integration on Azure.' },
+        { id: 'cu2', name: 'Fjordline Retail AS', plan: 'Standard', tenant: 'fjordline.example', number: 'K-1002', accountManagerId: 'ag2', notes: 'Dynamics 365 Business Central + M365 E3.' },
+        { id: 'cu3', name: 'Kestrel Engineering Ltd', plan: 'Basic', tenant: 'kestrel-eng.example', number: 'K-1003', accountManagerId: 'ag4', notes: 'Mostly on-prem. Migration to Azure planned.' },
+        { id: 'cu4', name: 'Marigold Health Clinics', plan: 'Premium', tenant: 'marigoldhealth.example', number: 'K-1004', accountManagerId: 'ag1', notes: 'Regulated environment – change approval required.' }
+      ],
+      contacts: [
+        { id: 'ct1', customerId: 'cu1', name: 'Markus Steiner', email: 'm.steiner@alpenblick.example', phone: '+49 89 5550 101', role: 'Head of IT', authorized: true, active: true },
+        { id: 'ct2', customerId: 'cu1', name: 'Petra Wagner', email: 'p.wagner@alpenblick.example', phone: '+49 89 5550 102', role: 'Cloud Administrator', authorized: true, active: true },
+        { id: 'ct3', customerId: 'cu1', name: 'Felix Braun', email: 'f.braun@alpenblick.example', phone: '+49 89 5550 103', role: 'Dispatcher', authorized: false, active: true },
+        { id: 'ct4', customerId: 'cu2', name: 'Ingrid Solberg', email: 'ingrid.solberg@fjordline.example', phone: '+47 22 55 01 01', role: 'ERP Manager', authorized: true, active: true },
+        { id: 'ct5', customerId: 'cu2', name: 'Anders Nygaard', email: 'anders.nygaard@fjordline.example', phone: '+47 22 55 01 02', role: 'Store Operations', authorized: false, active: true },
+        { id: 'ct6', customerId: 'cu3', name: 'Helen Carter', email: 'helen.carter@kestrel-eng.example', phone: '+44 20 7946 0101', role: 'IT Manager', authorized: true, active: true },
+        { id: 'ct7', customerId: 'cu3', name: 'Owen Price', email: 'owen.price@kestrel-eng.example', phone: '+44 20 7946 0102', role: 'CAD Engineer', authorized: false, active: true },
+        { id: 'ct8', customerId: 'cu4', name: 'Dr. Amara Okafor', email: 'a.okafor@marigoldhealth.example', phone: '+44 161 496 0101', role: 'CIO', authorized: true, active: true },
+        { id: 'ct9', customerId: 'cu4', name: 'Ben Whitfield', email: 'b.whitfield@marigoldhealth.example', phone: '+44 161 496 0102', role: 'Systems Administrator', authorized: true, active: true },
+        { id: 'ct10', customerId: 'cu4', name: 'Chloe Tran', email: 'c.tran@marigoldhealth.example', phone: '+44 161 496 0103', role: 'Practice Manager', authorized: false, active: true }
+      ],
+      tickets: []
+    };
+    function mk(n, o) {
+      var created = now - o.ago;
+      var t = {
+        id: 'CS-' + n, customerId: o.cu, contactId: o.ct, title: o.title, description: o.desc, severity: o.sev,
+        caseType: o.type || 'Incident / Break-fix', categoryId: o.cat, product: o.product, reason: o.reason,
+        environment: o.env || 'Production', impact: o.impact || '', msCaseNumber: o.ms || '',
+        status: 'New', assigneeId: o.ag || null, team: o.team || 'Service Desk', source: o.source || 'Portal',
+        createdAt: created, updatedAt: created, firstResponseAt: null, resolvedAt: null, closedAt: null,
+        pauses: [], messages: [], history: [], unreadAgent: o.ua || 0, unreadCustomer: o.uc || 0
+      };
+      log(t, 'contact', o.ct, 'Ticket created with severity ' + o.sev + ' via ' + t.source, created);
+      (o.msgs || []).forEach(function (m) {
+        var at = created + m[0];
+        t.messages.push({ id: uid('m'), at: at, authorType: m[1], authorId: m[2], body: m[3], internal: !!m[4] });
+        if (m[1] === 'agent' && !m[4] && !t.firstResponseAt) { t.firstResponseAt = at; t.status = 'Open'; log(t, 'system', null, 'First response sent – response SLA stopped', at); }
+        t.updatedAt = at;
+      });
+      if (o.ag) log(t, 'agent', 'ag5', 'Assignee changed: Unassigned → ' + by(db.agents, o.ag).name, created + 2 * MIN);
+      if (o.status && o.status !== t.status) {
+        var at = created + (o.statusAfter || o.ago * 0.6);
+        log(t, 'agent', o.ag || 'ag5', 'Status changed: ' + t.status + ' → ' + o.status, at);
+        setStatus(t, o.status, at); t.updatedAt = Math.max(t.updatedAt, at);
+      }
+      db.tickets.push(t);
+    }
+    mk(10008, { cu: 'cu1', ct: 'ct2', sev: 'A', ago: 9 * MIN, cat: 'azure', product: 'Virtual Machines', reason: 'VM not starting / boot failure', title: 'Production SAP application servers unreachable in West Europe', desc: 'Since 5 minutes both SAP app server VMs (sapapp01, sapapp02) are not reachable. Azure portal shows "VM agent not ready". Warehouse scanning is down.', impact: 'All 3 warehouses cannot book goods – approx. 400 users.', ua: 1 });
+    mk(10007, { cu: 'cu4', ct: 'ct9', sev: 'B', ago: 50 * MIN, cat: 'm365', product: 'Exchange Online', reason: 'Mail flow / delivery delays', title: 'Inbound mail from external senders delayed by 2+ hours', desc: 'External mail arrives heavily delayed since this morning. Internal mail is fine. Message trace shows "Pending" at the connector.', impact: 'Appointment confirmations from partner labs are late.', ag: 'ag2', team: 'Modern Workplace', uc: 1, msgs: [[12 * MIN, 'agent', 'ag2', 'Hello Ben, I have picked up your case. Could you send me two message IDs of affected mails so I can run an extended trace?'], [14 * MIN, 'agent', 'ag2', 'Suspect the inbound connector cert expired – check EOP config before calling MS.', true]] });
+    mk(10006, { cu: 'cu2', ct: 'ct4', sev: 'B', ago: 5 * HOUR, cat: 'dynamics', product: 'Dynamics 365 Business Central', reason: 'Posting / journal errors', title: 'Sales invoices cannot be posted – "Gen. Posting Setup" error', desc: 'Since the update last night no sales invoice can be posted in company FJORD-NO. Error: "The Gen. Posting Setup does not exist".', impact: 'Invoicing blocked for the Norwegian entity.', ag: 'ag3', team: 'Dynamics & Power Platform', status: 'Waiting on Microsoft', statusAfter: 3 * HOUR, ms: '2612030040001234', msgs: [[35 * MIN, 'agent', 'ag3', 'Hi Ingrid, I can reproduce the error in your sandbox. It looks related to the 27.2 minor update. I am opening a case with Microsoft and will keep you posted.'], [50 * MIN, 'contact', 'ct4', 'Thanks Mira. Is there a workaround so we can at least post the urgent ones?'], [70 * MIN, 'agent', 'ag3', 'Yes – as a temporary workaround I added the missing posting group combination in the setup. Please try posting invoice SI-20418 again.'], [3 * HOUR, 'agent', 'ag3', 'MS case opened as Sev B, engineer assigned.', true]] });
+    mk(10005, { cu: 'cu3', ct: 'ct6', sev: 'C', ago: 26 * HOUR, cat: 'onprem', product: 'Windows Server', reason: 'Active Directory replication', title: 'AD replication errors between DC01 and DC03', desc: 'repadmin /showrepl reports error 8606 (insufficient attributes) between DC01 and DC03 since the weekend.', ag: 'ag4', team: 'On-Premises & Infrastructure', status: 'Waiting on customer', statusAfter: 4 * HOUR, uc: 1, msgs: [[3 * HOUR, 'agent', 'ag4', 'Hello Helen, this points to lingering objects. Could you run "repadmin /removelingeringobjects" in advisory mode on DC03 and send me the output? Instructions attached in the KB article.'], [4 * HOUR, 'agent', 'ag4', 'Waiting for the advisory-mode output from the customer.', true]] });
+    mk(10004, { cu: 'cu1', ct: 'ct1', sev: 'C', ago: 2 * DAY, type: 'Service request', cat: 'security', product: 'Microsoft Entra ID', reason: 'Conditional Access policy', title: 'New Conditional Access policy for external contractors', desc: 'We need a CA policy that forces MFA and compliant device for the group "EXT-Contractors", excluding the break-glass accounts.', ag: 'ag1', team: 'Security & Identity', ua: 1, msgs: [[2 * HOUR, 'agent', 'ag1', 'Hi Markus, understood. I prepared the policy in report-only mode. Can you confirm the two break-glass accounts that must be excluded?'], [20 * HOUR, 'contact', 'ct1', 'Confirmed: bg-admin01 and bg-admin02. Please enable it on Friday after 18:00.']] });
+    mk(10003, { cu: 'cu4', ct: 'ct8', sev: 'D', ago: 3 * DAY, type: 'Question / How-to', cat: 'licensing', product: 'Microsoft 365 licensing', reason: 'License recommendation / comparison', title: 'Difference between M365 E3 and E5 for our compliance needs', desc: 'We are evaluating whether E5 Compliance is needed for our retention requirements or if E3 plus add-ons is enough.', ag: 'ag5', status: 'Resolved', statusAfter: 2 * DAY, msgs: [[5 * HOUR, 'agent', 'ag5', 'Hello Dr. Okafor, I have put together a comparison for your scenario. In short: E3 + the Purview add-on covers your retention labels; E5 is only needed if you want automatic classification.'], [30 * HOUR, 'contact', 'ct8', 'That answers it, thank you.']] });
+    mk(10002, { cu: 'cu2', ct: 'ct4', sev: 'C', ago: 6 * DAY, cat: 'power', product: 'Power Automate', reason: 'Flow failing / run errors', title: 'Approval flow for purchase orders fails with 429', desc: 'The PO approval flow fails intermittently with "429 Too Many Requests" on the Dataverse connector.', ag: 'ag3', team: 'Dynamics & Power Platform', status: 'Closed', statusAfter: 3 * DAY, msgs: [[4 * HOUR, 'agent', 'ag3', 'Hi Ingrid, the flow hits the service protection limits. I added a concurrency limit of 5 and a retry policy – please monitor for the next days.'], [2 * DAY, 'contact', 'ct4', 'No more failures since your change. You can close it.']] });
+    mk(10001, { cu: 'cu3', ct: 'ct6', sev: 'B', ago: 8 * DAY, cat: 'onprem', product: 'SQL Server', reason: 'Performance / slow queries', title: 'ERP database extremely slow after index maintenance', desc: 'Since the weekend maintenance job the ERP queries take 10x longer. CPU on SQL01 is at 95%.', ag: 'ag4', team: 'On-Premises & Infrastructure', status: 'Closed', statusAfter: 6 * DAY, msgs: [[6 * HOUR, 'agent', 'ag4', 'Hello Helen, sorry for the late first reply. Statistics were not updated after the rebuild. I ran sp_updatestats and performance is back to normal.'], [7 * HOUR, 'contact', 'ct6', 'Confirmed, much better.']] });
+    return db;
+  }
+})();
