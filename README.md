@@ -1,28 +1,40 @@
 # Northwind Service Desk – ticketing tool mockup
 
-Clickable mockup of a ticketing tool for a Microsoft partner / MSP. Two user interfaces share one data set and talk to each other live:
+Clickable mockup of a ticketing tool for a Microsoft partner / MSP. Two user interfaces share one data set and talk to each other live: a workspace for our engineers and a portal where customers report problems and questions about Microsoft products.
 
-| File | What it is |
+| Path | What it is |
 |---|---|
-| `index.html` | Launcher, demo script and a split view with both interfaces side by side |
-| `agent.html` | Workspace for our engineers: dashboard, queues, ticket handling, customers and contacts, SLA policies, reports |
-| `portal.html` | Customer portal: authorized contacts open tickets (severity A–D), follow progress and reply |
+| `web/index.html` | Launcher with a demo script and tabs: split view, agent workspace, customer portal |
+| `web/agent.html` | Agent workspace: dashboard, queues, ticket handling, internal notes, customers and contacts, SLA policies, reports |
+| `web/portal.html` | Customer portal: authorized contacts open tickets (severity A–D), follow progress and reply |
+| `api/` | Small Azure Functions API that stores the shared demo data in Blob Storage |
+| `infra/` | Bicep template: Static Web App + storage account |
+| `tools/dev-server.js` | Local server for the site and the API, no install needed |
 | `docs/CONCEPT.md` | **The detailed "what and how"**: roles, authorized contacts, severities, SLA rules, lifecycle, data model, target architecture, roadmap, open questions |
+| `docs/DEPLOY.md` | **Deploying to Azure** step by step |
 
-## Run it
+## Run it locally
 
-No install, no server, no build. Open `index.html` in Chrome, Edge or Firefox and follow the five-minute demo on that page.
+```
+node tools/dev-server.js
+```
 
-If your browser restricts `file://` pages, serve the folder instead: `npx serve .` or `python -m http.server`, then open the printed address.
+Open http://localhost:8080 and follow the five-minute demo on the page. Node.js 22 or later, nothing to install. Every browser that opens this address shares the same tickets ("shared data" badge in the header).
+
+Opening `web/index.html` directly from disk also works, without the API: the data then lives in that one browser ("local data").
+
+## Deploy to Azure
+
+The site is an Azure Static Web App with a managed Functions API and one Blob Storage container. `docs/DEPLOY.md` has the commands; `.github/workflows/azure-static-web-apps.yml` deploys on every push to `main`.
 
 ## How it works
 
-- `js/store.js` – shared data layer: seed data, ticket mutations, the SLA engine (business-hours maths, pause handling) and change notifications. Data is kept in the browser's `localStorage`; the `storage` event keeps both interfaces in sync across tabs and iframes.
-- `js/catalog.js` – Microsoft case-opening reasons: 8 areas (on-premises, Azure, Microsoft 365, Dynamics 365, Power Platform, security & identity, developer tools & data, licensing) → products → reasons.
-- `js/agent.js`, `js/portal.js` – the two interfaces. `css/base.css` holds the shared design tokens and components.
+- `web/js/store.js` – data layer: demo data, ticket mutations, the SLA engine (business-hours maths, pause handling) and sync. With the API it polls `/api/state` every 3 seconds and merges concurrent changes; without it, it uses the browser's storage.
+- `web/js/catalog.js` – Microsoft case-opening reasons: 8 areas → 78 products → about 500 reasons.
+- `web/js/agent.js`, `web/js/portal.js` – the two interfaces. `web/css/base.css` holds the shared design tokens and components.
 
-"Reset demo data" (launcher or agent workspace) restores the initial state. Company, customer and person names are fictional.
+Tests: `node tools/test-api.js` covers the API logic.
 
 ## What is mocked
 
-Sign-in (you pick a person instead of authenticating), e-mail notifications, attachments and the Microsoft support integration are not implemented. Authorization and internal-note filtering happen in the browser here and must be enforced on the server in a real system – see section 12 of the concept.
+This is a mockup with fictional companies and people. Choosing a person in the app is not authentication, e-mail notifications, attachments and the Microsoft support integration are not implemented, and the authorized-contact rule and the hiding of internal notes are enforced in the browser only. A production system must enforce them on the server – see section 12 of the concept. Do not put real customer data into a deployed copy.
