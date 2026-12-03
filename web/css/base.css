@@ -84,3 +84,6 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .empty { padding: 40px 16px; text-align: center; color: var(--muted); }
 .notice { padding: 10px 14px; border-radius: var(--radius); background: var(--info-soft); color: var(--info); border: 1px solid #b9dcf2; }
 .notice.warn { background: var(--warn-soft); color: var(--warn); border-color: #f3d9a4; } .notice.bad { background: var(--bad-soft); color: var(--bad); border-color: #f3bcbc; }
+
+/* links that open another GUI in a new tab make no sense when the GUI is embedded in the launcher */
+.framed a[target="_blank"][href$=".html"] { display: none; }

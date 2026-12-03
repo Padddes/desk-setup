@@ -755,7 +755,7 @@
   }
   function removeContact(id) {
     var k = Desk.contact(id);
-    if (k && confirm('Remove ' + k.name + ' from this customer? Existing tickets keep their history.')) Desk.removeContact(id);
+    if (k) Desk.confirm('Remove ' + k.name + ' from this customer? Existing tickets keep their history.', 'Remove contact', function () { Desk.removeContact(id); });
   }
 
   /* ---------- ticket property changes ---------- */
@@ -765,9 +765,11 @@
     var patch = {};
     if (key === 'severity') {
       var upward = SEV.indexOf(val) < SEV.indexOf(t.severity);
-      if (upward && !confirm('Raise severity from ' + t.severity + ' (' + Desk.SEVERITIES[t.severity].label + ') to ' + val +
-          ' (' + Desk.SEVERITIES[val].label + ')? This changes the SLA targets for this ticket.')) {
-        return render();
+      if (upward) {
+        Desk.confirm('Raise severity from ' + t.severity + ' (' + Desk.SEVERITIES[t.severity].label + ') to ' + val +
+          ' (' + Desk.SEVERITIES[val].label + ')? This changes the SLA targets for this ticket.', 'Raise severity',
+          function () { Desk.updateTicket(tid, { severity: val }, agentActor()); }, render);
+        return;
       }
       patch.severity = val;
     } else if (key === 'assigneeId') {
@@ -846,10 +848,11 @@
     render();
   }
   function resetDemo() {
-    if (!confirm('Reset all demo data to the original seed? Changes made in both GUIs will be lost.')) return;
-    state.suppressToasts = true;
-    Desk.reset();
-    location.hash = '#/dashboard';
+    Desk.confirm('Reset all demo data to the original seed? Changes made in both GUIs will be lost.', 'Reset data', function () {
+      state.suppressToasts = true;
+      Desk.reset();
+      location.hash = '#/dashboard';
+    });
   }
 
   /* ---------- event delegation ---------- */

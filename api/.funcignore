@@ -1,0 +1,5 @@
+.git*
+.vscode
+local.settings.json
+node_modules
+*.test.js

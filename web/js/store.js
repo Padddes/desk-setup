@@ -44,23 +44,57 @@
   };
   Desk.WARN_AT = 0.75; // SLA turns "warning" when 75% of the time is used
 
+  /* ---------- storage (falls back to memory where the browser blocks localStorage, e.g. sandboxed frames) ---------- */
+  var mem = {};
+  var store = {
+    get: function (k) { try { var v = localStorage.getItem(k); return v === null ? (k in mem ? mem[k] : null) : v; } catch (e) { return k in mem ? mem[k] : null; } },
+    set: function (k, v) { mem[k] = v; try { localStorage.setItem(k, v); } catch (e) { /* memory only */ } },
+    del: function (k) { delete mem[k]; try { localStorage.removeItem(k); } catch (e) { /* memory only */ } }
+  };
+
   /* ---------- persistence + pub/sub ---------- */
   var listeners = [];
   var cache = null;
   function load() {
     if (cache) return cache;
-    try { cache = JSON.parse(localStorage.getItem(KEY)); } catch (e) { cache = null; }
-    if (!cache || !cache.tickets) { cache = seed(); localStorage.setItem(KEY, JSON.stringify(cache)); }
+    try { cache = JSON.parse(store.get(KEY)); } catch (e) { cache = null; }
+    if (!cache || !cache.tickets) { cache = seed(); store.set(KEY, JSON.stringify(cache)); }
     return cache;
   }
   function save() {
-    localStorage.setItem(KEY, JSON.stringify(cache));
+    var json = JSON.stringify(cache);
+    store.set(KEY, json);
+    post({ desk: 'state', json: json });
     notify();
   }
   function notify() { listeners.slice().forEach(function (fn) { try { fn(cache); } catch (e) { console.error(e); } }); }
   window.addEventListener('storage', function (e) {
     if (e.key === KEY || e.key === null) { cache = null; load(); notify(); }
+    else if (e.key && e.key.indexOf('desk.session.') === 0) notify();
   });
+
+  /* Frame bridge: when the GUIs run as frames inside index.html, changes also travel by postMessage
+   * (child -> launcher -> other child). This keeps them in sync where frames cannot share localStorage. */
+  var framed = false;
+  try { framed = !window.DESK_ROOT && window.parent && window.parent !== window; } catch (e) { framed = !window.DESK_ROOT; }
+  if (framed) document.documentElement.classList.add('framed');
+  function post(msg) { if (framed) { try { window.parent.postMessage(msg, '*'); } catch (e) { /* not embedded */ } } }
+  window.addEventListener('message', function (e) {
+    var m = e.data;
+    if (!m || typeof m !== 'object') return;
+    if (m.desk === 'state' && typeof m.json === 'string') {
+      if (m.json === mem[KEY]) return;
+      try { var next = JSON.parse(m.json); if (!next || !next.tickets) return; cache = next; } catch (err) { return; }
+      store.set(KEY, m.json); notify();
+    } else if (m.desk === 'session' && m.side) {
+      if (m.id) store.set('desk.session.' + m.side, m.id); else store.del('desk.session.' + m.side);
+      notify();
+    }
+  });
+  /** Used by the launcher (index.html) to relay a message into a GUI frame. */
+  Desk.relay = function (targetWindow, msg) { try { targetWindow.postMessage(msg, '*'); } catch (e) { /* frame gone */ } };
+  Desk.stateJson = function () { load(); return JSON.stringify(cache); };
+  post({ desk: 'hello' });
   /** Subscribe to any data change (local or from the other GUI). Returns an unsubscribe fn. */
   Desk.subscribe = function (fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (l) { return l !== fn; }); }; };
   Desk.db = function () { return load(); };
@@ -68,8 +102,8 @@
 
   /* ---------- sessions (who is "logged in" in each GUI) ---------- */
   Desk.session = {
-    get: function (side) { return localStorage.getItem('desk.session.' + side) || null; }, // side: 'agent' | 'portal'
-    set: function (side, id) { if (id) localStorage.setItem('desk.session.' + side, id); else localStorage.removeItem('desk.session.' + side); }
+    get: function (side) { return store.get('desk.session.' + side) || null; }, // side: 'agent' | 'portal'
+    set: function (side, id) { if (id) store.set('desk.session.' + side, id); else store.del('desk.session.' + side); }
   };
 
   /* ---------- lookups ---------- */
@@ -180,6 +214,24 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
   };
   Desk.initials = function (name) { return String(name || '?').split(/\s+/).map(function (p) { return p[0]; }).slice(0, 2).join('').toUpperCase(); };
+
+  /* ---------- in-page confirm dialog (window.confirm is blocked in embedded/sandboxed pages) ---------- */
+  Desk.confirm = function (message, okLabel, onYes, onNo) {
+    var back = document.createElement('div');
+    back.className = 'modal-back'; back.style.zIndex = 70;
+    back.innerHTML = '<div class="modal" role="alertdialog" aria-modal="true" style="max-width:440px"><div class="modal-b">' + Desk.escape(message) +
+      '</div><div class="modal-f"><button class="btn" data-no>Cancel</button><button class="btn primary" data-yes>' + Desk.escape(okLabel || 'OK') + '</button></div></div>';
+    function close(yes) { document.removeEventListener('keydown', key, true); back.remove(); var fn = yes ? onYes : onNo; if (fn) fn(); }
+    function key(e) { if (e.key === 'Escape') { e.stopPropagation(); close(false); } }
+    back.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (e.target.hasAttribute('data-yes')) close(true);
+      else if (e.target.hasAttribute('data-no') || e.target === back) close(false);
+    });
+    document.addEventListener('keydown', key, true);
+    document.body.appendChild(back);
+    back.querySelector('[data-yes]').focus();
+  };
 
   /* ---------- mutations ---------- */
   function uid(p) { return p + Math.random().toString(36).slice(2, 9); }
@@ -312,7 +364,8 @@
   }
   function adopt(state, etag) {
     cache = state; remote.etag = etag;
-    localStorage.setItem(KEY, JSON.stringify(cache));
+    var json = JSON.stringify(cache);
+    store.set(KEY, json); post({ desk: 'state', json: json });
   }
   function replay() {
     quiet = true;
@@ -339,7 +392,7 @@
     }).catch(function () { /* offline – keep showing the last known state */ });
   }
   function connect() {
-    if (!/^https?:$/.test(location.protocol) || !window.fetch) return;
+    if (!/^https?:$/.test(location.protocol) || location.origin === 'null' || window.origin === 'null' || !window.fetch) return; // no API from disk or sandboxed frames
     call('GET', API).then(function (res) {
       if (res.status !== 200 || !res.json || !('etag' in res.json)) return; // no API here: stay local
       remote.on = true;

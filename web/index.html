@@ -3,43 +3,52 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Northwind Service Desk – Mockup</title>
+<title>Northwind Service Desk – Ticketing Mockup</title>
 <link rel="stylesheet" href="css/base.css">
 <style>
   body { display: flex; flex-direction: column; }
-  header { background: #161c2b; color: #fff; padding: 10px 18px; display: flex; align-items: center; gap: 12px; flex: none; }
-  header h1 { font-size: 16px; } header .muted { color: #9aa5bd; }
+  header { background: #161c2b; color: #fff; padding: 8px 16px; display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
+  header h1 { font-size: 16px; white-space: nowrap; }
+  header nav { display: flex; gap: 4px; flex-wrap: wrap; }
   header .btn { background: transparent; color: #fff; border-color: #3a4560; } header .btn:hover { background: #232c42; }
   header .btn.on { background: var(--brand); border-color: var(--brand); }
-  #launch { max-width: 980px; margin: 0 auto; padding: 40px 20px; width: 100%; }
-  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 24px 0; }
-  .tile { display: block; padding: 22px; color: inherit; } .tile:hover { text-decoration: none; border-color: var(--brand); }
+  #launch { flex: 1; overflow: auto; }
+  #launch .inner { max-width: 980px; margin: 0 auto; padding: 36px 20px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin: 24px 0; }
+  .tile { display: block; padding: 22px; color: inherit; text-align: left; font: inherit; cursor: pointer; } .tile:hover { border-color: var(--brand); }
   .tile h2 { margin-bottom: 6px; color: var(--brand-dark); }
-  ol { padding-left: 20px; } ol li { margin: 6px 0; }
-  #split { flex: 1; display: flex; min-height: 0; }
-  #split section { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-  #split section + section { border-left: 3px solid #161c2b; }
-  #split .cap { background: var(--neutral-soft); padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); display: flex; }
-  #split .frame { flex: 1; position: relative; overflow: hidden; min-height: 0; }
-  #split iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
+  ol { padding-left: 20px; margin: 0; } ol li { margin: 6px 0; }
+  #stage { flex: 1; display: flex; min-height: 0; }
+  #stage section { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #stage section + section { border-left: 3px solid #161c2b; }
+  #stage .cap { background: var(--neutral-soft); padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  #stage .frame { flex: 1; position: relative; overflow: hidden; min-height: 0; }
+  #stage iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
+  body.one #stage .cap { display: none; }
+  .standalone-links { margin-top: 14px; } .framed .standalone-links { display: none; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Northwind Service Desk</h1><span class="muted small">clickable mockup</span> <span class="badge" id="mode" title="">local data</span>
+  <h1>Northwind Service Desk</h1>
+  <span class="badge" id="mode">local data</span>
   <span class="spacer"></span>
-  <button class="btn sm" id="b-home">Overview</button>
-  <button class="btn sm" id="b-split">Split view</button>
+  <nav>
+    <button class="btn sm" data-view="overview">Overview</button>
+    <button class="btn sm" data-view="split">Split view</button>
+    <button class="btn sm" data-view="agent">Agent workspace</button>
+    <button class="btn sm" data-view="portal">Customer portal</button>
+  </nav>
   <button class="btn sm" id="b-reset">Reset demo data</button>
 </header>
 
-<div id="launch">
+<div id="launch"><div class="inner">
   <h1>Ticketing tool mockup</h1>
   <p class="muted">Two user interfaces that share the same data and talk to each other live: a workspace for our engineers and a portal for customers who report problems or questions about Microsoft products.</p>
   <div class="tiles">
-    <a class="card tile" href="agent.html" target="_blank"><h2>Agent workspace →</h2>Queues, ticket handling, internal notes, SLA timers, customers and authorized contacts, reports.</a>
-    <a class="card tile" href="portal.html" target="_blank"><h2>Customer portal →</h2>Authorized contacts open tickets with severity A–D, follow progress and reply to the engineer.</a>
-    <a class="card tile" href="#split" id="t-split"><h2>Split view →</h2>Both interfaces side by side to watch a message travel from one to the other.</a>
+    <button class="card tile" data-view="split"><h2>Split view →</h2>Both interfaces side by side to watch a message travel from one to the other.</button>
+    <button class="card tile" data-view="agent"><h2>Agent workspace →</h2>Queues, ticket handling, internal notes, SLA timers, customers and authorized contacts, reports.</button>
+    <button class="card tile" data-view="portal"><h2>Customer portal →</h2>Authorized contacts open tickets with severity A–D, follow progress and reply to the engineer.</button>
   </div>
   <div class="card"><div class="card-h"><h3>Five-minute demo</h3></div><div class="card-b">
     <ol>
@@ -51,42 +60,65 @@
       <li>Sign out of the portal and sign in as <b>Chloe Tran</b> (normal contact): she can read tickets but cannot open one.</li>
       <li>In the agent workspace open <b>Customers → Marigold Health Clinics</b> and authorize Chloe – the portal unlocks immediately.</li>
     </ol>
-    <p class="muted small">The full concept, data model, SLA rules and the path to a production system are described in <code>docs/CONCEPT.md</code> in the repository; deployment to Azure is covered in <code>docs/DEPLOY.md</code>.</p>
+    <p class="muted small standalone-links">Open in separate windows: <a href="agent.html" target="_blank" rel="noopener">agent workspace</a> · <a href="portal.html" target="_blank" rel="noopener">customer portal</a></p>
   </div></div>
+</div></div>
+
+<div id="stage" class="hidden">
+  <section id="s-agent"><div class="cap">Agent workspace (our engineers)</div><div class="frame"><iframe id="f-agent" title="Agent workspace"></iframe></div></section>
+  <section id="s-portal"><div class="cap">Customer portal</div><div class="frame"><iframe id="f-portal" title="Customer portal"></iframe></div></section>
 </div>
 
-<div id="split" class="hidden">
-  <section><div class="cap">Agent workspace (our engineers)</div><div class="frame"><iframe id="f-agent" title="Agent workspace"></iframe></div></section>
-  <section><div class="cap">Customer portal</div><div class="frame"><iframe id="f-portal" title="Customer portal"></iframe></div></section>
-</div>
-
+<script>window.DESK_ROOT = true; // this page hosts the GUI frames; it never reports to a parent page</script>
 <script src="js/store.js"></script>
 <script>
-  var launch = document.getElementById('launch'), split = document.getElementById('split');
-  function show() {
-    var on = location.hash === '#split';
-    launch.classList.toggle('hidden', on); split.classList.toggle('hidden', !on);
-    document.getElementById('b-split').classList.toggle('on', on);
-    document.getElementById('b-home').classList.toggle('on', !on);
-    if (on && !document.getElementById('f-agent').src) {
-      document.getElementById('f-agent').src = 'agent.html';
-      document.getElementById('f-portal').src = 'portal.html';
-    }
-  }
-  document.getElementById('b-home').onclick = function () { location.hash = ''; };
-  document.getElementById('b-split').onclick = function () { location.hash = '#split'; };
-  document.getElementById('b-reset').onclick = function () {
-    if (confirm('Reset all demo data to the initial state?')) { Desk.reset(); Desk.session.set('portal', null); location.reload(); }
-  };
-  // Each interface is designed for a full window; in the split view it is rendered at DESIGN_W and scaled down to fit.
-  var DESIGN_W = 1200;
+(function () {
+  var VIEWS = ['overview', 'split', 'agent', 'portal'];
+  var DESIGN_W = 1200; // each GUI is designed for a full window; narrower panes are rendered at this width and scaled down
+  var frames = { agent: document.getElementById('f-agent'), portal: document.getElementById('f-portal') };
+  var launch = document.getElementById('launch'), stage = document.getElementById('stage');
+
+  function current() { var v = location.hash.replace('#', ''); return VIEWS.indexOf(v) === -1 ? 'overview' : v; }
   function fit() {
-    Array.prototype.forEach.call(document.querySelectorAll('#split .frame'), function (box) {
-      var f = box.firstElementChild, k = Math.min(1, box.clientWidth / DESIGN_W);
-      f.style.width = (box.clientWidth / k) + 'px'; f.style.height = (box.clientHeight / k) + 'px'; f.style.transform = 'scale(' + k + ')';
+    Object.keys(frames).forEach(function (k) {
+      var f = frames[k], box = f.parentNode;
+      if (!box.clientWidth) return;
+      var s = Math.min(1, box.clientWidth / DESIGN_W);
+      f.style.width = (box.clientWidth / s) + 'px'; f.style.height = (box.clientHeight / s) + 'px'; f.style.transform = 'scale(' + s + ')';
     });
   }
-  window.addEventListener('resize', fit); window.addEventListener('hashchange', function () { setTimeout(fit, 0); }); setTimeout(fit, 0);
+  function show() {
+    var v = current(), overview = v === 'overview';
+    launch.classList.toggle('hidden', !overview); stage.classList.toggle('hidden', overview);
+    document.body.classList.toggle('one', v === 'agent' || v === 'portal');
+    document.getElementById('s-agent').classList.toggle('hidden', v === 'portal');
+    document.getElementById('s-portal').classList.toggle('hidden', v === 'agent');
+    Array.prototype.forEach.call(document.querySelectorAll('header [data-view]'), function (b) { b.classList.toggle('on', b.getAttribute('data-view') === v); });
+    if (!overview) Object.keys(frames).forEach(function (k) { if ((v === 'split' || v === k) && !frames[k].getAttribute('src')) frames[k].src = k + '.html'; });
+    fit();
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-view]');
+    if (b) location.hash = b.getAttribute('data-view');
+  });
+  document.getElementById('b-reset').addEventListener('click', function () {
+    Desk.confirm('Reset all demo data to the initial state?', 'Reset data', function () {
+      Desk.reset(); Desk.session.set('portal', null);
+      Object.keys(frames).forEach(function (k) {
+        Desk.relay(frames[k].contentWindow, { desk: 'session', side: 'portal', id: null });
+        Desk.relay(frames[k].contentWindow, { desk: 'state', json: Desk.stateJson() });
+      });
+    });
+  });
+  // Relay data changes between the two frames (needed where frames cannot share localStorage).
+  window.addEventListener('message', function (e) {
+    var m = e.data; if (!m || typeof m !== 'object' || !m.desk) return;
+    Object.keys(frames).forEach(function (k) {
+      var w = frames[k].contentWindow; if (!w) return;
+      if (m.desk === 'hello' && e.source === w) Desk.relay(w, { desk: 'state', json: Desk.stateJson() });
+      if (m.desk === 'state' && e.source !== w) Desk.relay(w, m);
+    });
+  });
   function mode() {
     var shared = Desk.mode() === 'shared', el = document.getElementById('mode');
     el.textContent = shared ? 'shared data' : 'local data';
@@ -94,7 +126,8 @@
     el.title = shared ? 'Synced through the API: everyone using this site sees the same tickets.' : 'Data is kept in this browser only.';
   }
   Desk.subscribe(mode); mode();
-  window.addEventListener('hashchange', show); show();
+  window.addEventListener('resize', fit); window.addEventListener('hashchange', show); show();
+})();
 </script>
 </body>
 </html>
