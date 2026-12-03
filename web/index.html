@@ -8,17 +8,19 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;600&family=Source+Sans+3:wght@400;600;700&display=swap">
 <link rel="stylesheet" href="css/base.css">
+<script>window.DESK_ROOT = true; // this page hosts the GUI frames; it never reports to a parent page</script>
+<script src="js/theme.js"></script>
 <style>
   body { display: flex; flex-direction: column; }
   header { background: var(--chrome); color: #fff; padding: 0 14px; display: flex; align-items: stretch; gap: 14px; flex: none; flex-wrap: wrap; min-height: 46px; }
   header h1 { font-size: 16px; font-weight: 600; white-space: nowrap; align-self: center; display: flex; align-items: center; gap: 9px; }
   header h1::before { content: ''; width: 12px; height: 12px; border-radius: 50%; background: var(--accent-bright); }
-  header .badge { align-self: center; background: var(--chrome-3); color: var(--chrome-text); } header .badge.ok { background: var(--accent); color: #fff; }
+  header .badge { align-self: center; background: var(--chrome-3); color: var(--chrome-text); } header .badge.ok { background: var(--accent); color: var(--on-accent); }
   header nav { display: flex; flex-wrap: wrap; }
   header nav .btn { border: 0; border-bottom: 3px solid transparent; border-radius: 0; background: none; color: var(--chrome-text); padding: 0 14px; min-height: 46px; }
   header nav .btn:hover { background: var(--chrome-2); color: #fff; }
   header nav .btn.on { color: #fff; border-bottom-color: var(--accent-bright); font-weight: 600; }
-  #b-reset { align-self: center; background: none; color: var(--chrome-text); border-color: var(--chrome-3); } #b-reset:hover { background: var(--chrome-2); color: #fff; }
+  #b-reset, #b-look { align-self: center; background: none; color: var(--chrome-text); border-color: var(--chrome-3); } #b-reset:hover, #b-look:hover { background: var(--chrome-2); color: #fff; }
   #launch { flex: 1; overflow: auto; }
   #launch .hero { background: linear-gradient(180deg, var(--chrome-2), var(--chrome)); color: #fff; padding: 40px 20px 72px; }
   #launch .hero > div, #launch .inner { max-width: 1000px; margin: 0 auto; }
@@ -52,6 +54,7 @@
     <button class="btn sm" data-view="agent">Agent workspace</button>
     <button class="btn sm" data-view="portal">Customer portal</button>
   </nav>
+  <button class="btn sm" id="b-look" data-appearance>Appearance</button>
   <button class="btn sm" id="b-reset">Reset demo data</button>
 </header>
 
@@ -86,7 +89,6 @@
   <section id="s-portal"><div class="cap">Customer portal</div><div class="frame"><iframe id="f-portal" title="Customer portal"></iframe></div></section>
 </div>
 
-<script>window.DESK_ROOT = true; // this page hosts the GUI frames; it never reports to a parent page</script>
 <script src="js/store.js"></script>
 <script>
 (function () {

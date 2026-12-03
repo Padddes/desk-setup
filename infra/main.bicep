@@ -21,6 +21,10 @@ param sku string = 'Free'
 @description('Blob container that holds state.json.')
 param containerName string = 'desk'
 
+@secure()
+@description('Shared key for POST /api/mail/inbound (sent by the mail flow in the x-desk-key header). Empty means mail intake is disabled (HTTP 503). This template writes MAIL_INBOUND_KEY on every deployment, so a deployment that omits this parameter sets the key back to empty.')
+param mailInboundKey string = ''
+
 var uniqueSuffix = uniqueString(resourceGroup().id)
 var storageAccountName = take('${toLower(namePrefix)}st${uniqueSuffix}', 24)
 var staticWebAppName = '${toLower(namePrefix)}-swa-${uniqueSuffix}'
@@ -72,6 +76,7 @@ resource staticWebAppSettings 'Microsoft.Web/staticSites/config@2025-03-01' = {
   properties: {
     STATE_STORAGE: 'DefaultEndpointsProtocol=https;AccountName=${storage.name};AccountKey=${storage.listKeys().keys[0].value};EndpointSuffix=${environment().suffixes.storage}'
     STATE_CONTAINER: containerName
+    MAIL_INBOUND_KEY: mailInboundKey
   }
 }
 

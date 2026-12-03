@@ -8,6 +8,10 @@
       "allowedRoles": ["anonymous"]
     },
     {
+      "route": "/api/mail/inbound",
+      "allowedRoles": ["anonymous"]
+    },
+    {
       "route": "/*",
       "allowedRoles": ["authenticated"]
     }

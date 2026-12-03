@@ -13,6 +13,9 @@
     },
     "containerName": {
       "value": "desk"
+    },
+    "mailInboundKey": {
+      "value": ""
     }
   }
 }

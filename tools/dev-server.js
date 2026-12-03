@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const { handle, MAX_BODY_BYTES } = require('../api/src/lib/state-logic');
+const { handleMailInbound, MAX_REQUEST_BYTES } = require('../api/src/lib/mail-logic');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const WEB_ROOT = path.join(REPO_ROOT, 'web');
@@ -69,10 +70,10 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-// Reads at most MAX_BODY_BYTES + 1 bytes; state-logic then answers 413 for anything larger.
-function readBodyText(req) {
+// Reads at most limit + 1 bytes; the logic then answers 413 for anything larger.
+function readBodyText(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
-    const limit = MAX_BODY_BYTES + 1;
+    const limit = maxBytes + 1;
     const chunks = [];
     let size = 0;
     req.on('data', (chunk) => {
@@ -85,7 +86,23 @@ function readBodyText(req) {
   });
 }
 
+// Same key rule as Azure: MAIL_INBOUND_KEY from the environment. The dev default is "dev-key".
+const MAIL_INBOUND_KEY = process.env.MAIL_INBOUND_KEY || 'dev-key';
+
 async function handleApi(req, res, url, storage) {
+  if (url.pathname === '/api/mail/inbound') {
+    const bodyText = await readBodyText(req, MAX_REQUEST_BYTES);
+    const result = await handleMailInbound(
+      {
+        method: req.method,
+        providedKey: req.headers['x-desk-key'] || null,
+        configuredKey: MAIL_INBOUND_KEY,
+        bodyText,
+      },
+      storage
+    );
+    return sendJson(res, result.status, result.json);
+  }
   if (url.pathname !== '/api/state') return sendJson(res, 404, { error: 'not found' });
   const bodyText = req.method === 'PUT' ? await readBodyText(req) : '';
   const result = await handle({ method: req.method, v: url.searchParams.get('v'), bodyText }, storage);
@@ -161,6 +178,11 @@ function main() {
     console.log(`Desk dev server: http://localhost:${port}`);
     console.log(`  static files from: ${served}`);
     console.log(`  API: http://localhost:${port}/api/state (${persistFile ? `persisted to ${persistFile}` : 'in memory'})`);
+    console.log(`  mail intake: http://localhost:${port}/api/mail/inbound (key from MAIL_INBOUND_KEY, default "dev-key")`);
+    console.log('  test it with:');
+    console.log(`    curl -X POST http://localhost:${port}/api/mail/inbound \\`);
+    console.log(`      -H "x-desk-key: ${MAIL_INBOUND_KEY}" -H "Content-Type: application/json" \\`);
+    console.log(`      -d '{"from":"Test Customer <test@alpenblick.example>","subject":"Hello","body":"Test mail"}'`);
   });
 }
 
