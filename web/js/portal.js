@@ -53,7 +53,7 @@
   }
   function myCustomer(c) { return Desk.customer(c.customerId); }
   function canWrite(c) { return Desk.canCreateTicket(c.id); }
-  function planOf(cu) { return Desk.SLA_PLANS[cu.plan] ? cu.plan : 'Standard'; }
+  function planOf(cu) { return Desk.SLA_PLANS[cu.plan] ? cu.plan : (Desk.settings().defaultPlan || Object.keys(Desk.SLA_PLANS)[0]); }
   function covText(cov) { return cov === '24x7' ? '24x7' : 'business hours'; }
   function authorizedOf(customerId) {
     return Desk.contactsOf(customerId).filter(function (x) { return x.authorized && x.active !== false; });
