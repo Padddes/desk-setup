@@ -264,7 +264,7 @@ Production: tenants and subscriptions come from Partner Center (section 4.8 and 
 
 ### 4.7 Maintaining customer data in the agent workspace
 
-Customer Administration in the navigator has four lists with search, filters and counts: **Customers**, **Contacts**, **Tenants** and **Subscriptions**. Each customer record has tabs for its contacts, tickets, emails and SLA plan. Staff add and edit records in forms; contacts can be authorized, revoked and deactivated from the contact list.
+Customer Administration in the navigator has four lists with search, filters and counts: **Customers**, **Contacts**, **Tenants** and **Subscriptions**. Each customer record has tabs for its contacts, tenants, subscriptions, tickets, emails and SLA plan. Staff add and edit records in forms; contacts can be authorized, revoked and deactivated from the contact list.
 
 - Authorization is changed in the workspace with `Desk.setAuthorized`. The mockup does not record a reason or an approver; production does (section 4.3).
 - The customer's plan is chosen from the plans in the service-level settings (section 6.11).
@@ -730,10 +730,10 @@ flowchart TD
     A[Email arrives in the shared mailbox] --> B[Tracked as EM-number<br/>status New, queue Service Desk]
     B --> C{Sender address equals<br/>a contact address?}
     C -- yes --> D[Customer and contact found<br/>authorized = contact flag]
-    C -- no --> E{Sender domain equals<br/>a customer tenant domain?}
+    C -- no --> E{Sender domain is a domain<br/>of a customer tenant?}
     E -- yes --> F[Customer found, person unknown<br/>authorized = unknown]
     E -- no --> G[Unknown sender<br/>authorized = unknown]
-    D --> H{Ticket number CS-nnnnn in subject or body,<br/>ticket of the same customer, not Closed?}
+    D --> H{Ticket number CS-nnnnn in subject or body,<br/>ticket of the same customer, not Closed,<br/>sender authorized or original requester?}
     H -- yes --> I[Appended to the ticket conversation<br/>status Linked; a ticket that was Waiting on customer<br/>or Resolved goes back to Open]
     H -- no --> Q[Stays in queue Service Desk<br/>suggested queue from keywords]
     F --> Q
@@ -752,6 +752,8 @@ Rules, as implemented in `triage()` in `store.js`:
 | Auto-link | All four must hold: the sender is a known contact (exact address match); the ticket's customer equals the contact's customer; the ticket is not Closed; and the contact is either authorized or the ticket's original requester (`contactId`) | Email is appended to the ticket conversation as a message, status `Linked`, the email history says "Automatically linked" |
 | Re-open | Auto-link to a ticket in `Waiting on customer` or `Resolved` | Ticket status becomes `Open` (the customer answered) |
 | Queue | Everything else | Queue `Service Desk`, `suggestedQueue` from the keyword table (10.6) |
+
+The auto-link rule needs every condition in the table above. Mail from anyone else, including an unknown sender or a contact of the same customer who is neither authorized nor the requester, stays in the queue for an agent to decide (10.5).
 
 The mockup never creates a ticket automatically. Every ticket from an email is created by an agent (10.4).
 
@@ -788,7 +790,7 @@ Only `New` and `In progress` are open (`Desk.isEmailOpen`). Unread emails are ma
 
 **What the agent does.** Before creating a ticket, the agent verifies the request with an authorized contact of the customer: a call back to a number already on record, or a reply to the authorized contact. Only then is the ticket created. If the sender is a known person who is not authorized, the agent asks the account manager whether the person may open tickets (section 4.4). If the sender is unknown, the agent closes the email as spam or asks the sender to contact the customer's authorized contact. The verification is recorded in the email history (the close reason or a reply).
 
-**Mockup limits.** The mockup relies on the agent for this rule: `Desk.emailToTicket` does not check authorization, and the auto-link rule (10.2) also applies to contacts that are not authorized. In production, a read-only contact's email must be stored as an internal item or held for review, not posted as a public message (section 4.4 and section 13.5).
+**Mockup limits.** The mockup relies on the agent for this rule: `Desk.emailToTicket` does not check authorization. The auto-link rule (10.2) does not link mail from a contact who is not authorized, unless that contact is the original requester of the ticket. In production, a read-only contact's email must be stored as an internal item or held for review, not posted as a public message (section 4.4 and section 13.5).
 
 ### 10.6 Queues and routing keywords
 
@@ -841,6 +843,7 @@ The tracked email, as built by `triage()` in `store.js`:
 | `unread` | boolean | Not yet opened by an agent |
 | `replies` | list of `{ at, agentId, body }` | Replies recorded with `replyEmail` |
 | `history` | list | Events written by `log()`: receipt, matching, pick-up, routing, conversion, closing |
+| `messageId` | string or null | Internet Message-ID from the raw intake, copied by `triage()` (see the note below the raw intake table) |
 
 **Raw intake email** (the server contract; `state.inbound` in the shared state document, written by `POST /api/mail/inbound`):
 
@@ -852,7 +855,7 @@ The tracked email, as built by `triage()` in `store.js`:
 | `receivedAt` | number (ms) | Time of receipt |
 | `messageId` | string or null | Internet Message-ID, used to drop duplicates on the server while the email is in `inbound` or in `emails` |
 
-`store.js` does not yet copy `messageId` onto the tracked email, so the server can only drop duplicates against emails that are still in `inbound`.
+`triage()` copies `messageId` onto the tracked email. The server drops a repeated delivery when the same `messageId` is still in `inbound` or already in `emails` (`api/src/lib/mail-logic.js`).
 
 ### 10.8 SLA for emails
 
@@ -881,9 +884,9 @@ Each screen lists the data it uses from `store.js`.
 | Ticket queues | Work lists | Views: My tickets, Team queue, Unassigned, SLA at risk (warning or breached, sorted by remaining time), Waiting on customer, Waiting on Microsoft, All. Columns: ID, severity, customer, title, status, assignee, the worse SLA clock with remaining time | `Desk.slaWorst`, `Desk.sla().response/resolution.remainingMs` |
 | Ticket detail | Handle one ticket | Header: ID, severity (change control), status (change control), assignee, team, source, created time. SLA panel with both clocks, due times, pauses listed. Conversation: public replies and internal notes in one timeline with a clear visual difference. Reply box with a switch "public / internal". Side panel: case type, category, product, reason, environment, impact, Microsoft case number, customer contact, history | `Desk.ticket`, `Desk.addMessage`, `Desk.updateTicket`, `Desk.markRead`, `Desk.sla` |
 | New ticket on behalf | Open a ticket for a customer who called | Choose customer (search), choose contact (only contacts of that customer, with authorization shown), severity with SLA targets, classification cascade, title, description, source = Phone or Email, optional assignee | `Desk.createTicket` with `actor.type = 'agent'` |
-| Customers and contacts | Customer administration | Customer list with plan and account manager. Customer detail: plan, tenant, customer number, account manager, notes, open tickets. Contacts tab: list with role, authorized badge, active flag; buttons to add, edit, authorize, revoke, deactivate | `Desk.customer`, `Desk.contactsOf`, `Desk.saveContact`, `Desk.setAuthorized`, `Desk.removeContact` |
+| Customer administration | Maintain customer master data (section 4) | Lists of customers, contacts, tenants and subscriptions with search, filters and counts. Customer record with tabs for contacts, tenants, subscriptions, tickets, emails and SLA plan. Contacts: role, authorized badge, active flag; buttons to add, edit, authorize, revoke, deactivate. Import data: CSV wizard (section 4.8) | `Desk.customer`, `Desk.contactsOf`, `Desk.saveContact`, `Desk.setAuthorized`, `Desk.removeContact`, `Desk.saveTenant`, `Desk.saveSubscription`, `Desk.importRecords`, `Desk.importer` |
 | Mailbox | Work the shared mailbox | Queues: Service Desk, the technical teams, Sales and Account Management, with counts of new and unread emails. Email detail: sender with the matched customer and contact (and whether the contact is authorized), the email text, the suggested queue, the actions of section 10.4, history and replies. Unread count in the header | `Desk.emailsIn`, `Desk.email`, `Desk.receiveEmail`, `Desk.ingestInbound`, `Desk.assignEmail`, `Desk.routeEmail`, `Desk.emailToTicket`, `Desk.linkEmail`, `Desk.replyEmail`, `Desk.closeEmail`, `Desk.markEmailRead` |
-| SLA policies | View and maintain the plans | Matrix of plan by severity with response, resolution and coverage. Read-only for team leads; editable for administrators with a change reason. Business hours and warning threshold shown as configuration | `Desk.SLA_PLANS`, `Desk.BUSINESS`, `Desk.WARN_AT` |
+| Service levels (System Settings) | Maintain the plans and SLA settings (section 6.11) | Plans with targets and coverage per severity, default plan, severity names, business hours, warning threshold, pause statuses, reset. Change log on a separate page. Read-only SLA overview under Service Levels | `Desk.settings`, `Desk.savePlan`, `Desk.removePlan`, `Desk.saveSlaSettings`, `Desk.resetSlaSettings`, `Desk.settingsLog` |
 | Reports | Management view | Tickets by severity and product, SLA compliance per plan (met and breached share), mean time to first response, backlog by status, reopened tickets. Filter by customer, team and period. Production only | Derived from tickets and history |
 
 Global elements: search by ticket number, customer or title; the list of unread items in the header; a live indicator that shows the connection state.
@@ -904,23 +907,51 @@ Customers see the status labels of section 7.1 with a sentence each, for example
 
 ---
 
+### 11.3 Agent workspace layout
+
+The agent workspace follows a ServiceNow-style layout, so that staff who know that kind of tool find their way quickly:
+
+- **Banner.** A dark bar in the navigation colour, with the signed-in agent, global search, the Appearance button and the unread indicator.
+- **Application navigator.** A left column with groups: Self-Service, Mailbox, Tickets, Team queues, Sales & Accounts, Customer Administration, Service Levels, Reports and System Settings. Items show counts where they are meaningful. A filter box narrows the groups and items; groups can be collapsed.
+- **List views.** A title with the record count, a search with a choice of column, filter drop-downs, and a breadcrumb line that states the filters in plain words (for example "State is open > Sorted by SLA urgency"). Column headers sort. The footer shows "Rows 1 - n of m".
+- **Record forms.** A header with the record number, status and severity, and actions (for example Assign to me, Resolve, Update). Fields are laid out in two columns. Related lists are shown as tabs with counts.
+- **Activity stream.** Messages are labelled as they are: "Additional comments" for messages the customer can see, "Work notes" for internal notes that are never shown in the portal, and "Email received" for mail. The composer has the same choice, with the labels "Additional comments (customer visible)" and "Work notes (internal, not visible to the customer)".
+
+The portal uses the same shared components (`web/css/base.css`) but is a separate, simpler interface (section 11.2).
+
+### 11.4 Appearance
+
+Both interfaces and the launcher have an **Appearance** button that opens one panel with four settings:
+
+| Setting | Values | What it changes |
+|---|---|---|
+| Mode | Light, Dark, Match system | Colours of the content area. "Match system" follows the operating system's light or dark setting |
+| Navigation theme | Slate, Midnight, Forest, Plum, Graphite, Petrol | Colours of the banner and the navigator |
+| Accent colour | Green (default), Blue, Teal, Violet, Magenta, Orange, Amber, Red, or any custom colour | Primary buttons, the active module and selected items |
+| Density | Comfortable (default), Compact | Spacing of rows and forms |
+
+The settings are saved in the browser (`localStorage`, key `desk.theme`), not in the shared data. Each person keeps their own look on each browser, and Reset demo data does not change it. A change made in one frame of the launcher is passed to the other frames at once. The panel's Reset button returns to the defaults: light, Slate, Green, Comfortable.
+---
+
 ## 12. Data model
 
 ### 12.1 Entity tables
 
 The tables list every field the data layer creates or reads. Types are the JavaScript value types in `store.js`; production types are given in the last column where they differ.
 
-**Customer** (`db.customers`, created by `Desk.saveCustomer`)
+**Customer** (`db.customers`, created by `Desk.saveCustomer` or `Desk.importRecords`)
 
 | Field | Type | Description | Production type |
 |---|---|---|---|
 | id | string | Identifier, seed `cu1` to `cu4`; generated as `cu` plus random characters | uuid |
 | name | string | Legal company name | string(200) |
-| plan | string | `Premium`, `Standard` or `Basic`; selects the SLA plan | enum, FK to SLA plan |
-| tenant | string | Microsoft tenant domain, for example `marigoldhealth.example` | string, unique per customer |
+| plan | string | Name of a plan in `db.settings.plans`; `Premium`, `Standard` or `Basic` when delivered | enum, FK to SLA plan |
 | number | string | Customer number, for example `K-1004` | string, unique |
 | accountManagerId | string | Agent id of the account manager | FK to Agent |
+| country | string | Country, used for display and for holiday calendars in production (section 6.8) | string |
+| active | boolean | `false` for a deactivated customer (section 4.6) | boolean |
 | notes | string | Free text for the account | text |
+| tenant | string | Legacy: one primary domain. Older data sets with only this field are converted into a tenant record when loaded; the tenant records are used everywhere else | removed (use Tenant) |
 
 **Contact** (`db.contacts`, created by `Desk.saveContact`)
 
@@ -945,7 +976,58 @@ The tables list every field the data layer creates or reads. Types are the JavaS
 | team | string | Team name, one of `db.teams` | FK to Team |
 | role | string | Job title (free text in the mockup) | FK to Role |
 
-`db.teams` is a list of six team names: Service Desk, Azure & Cloud, Modern Workplace, Dynamics & Power Platform, On-Premises & Infrastructure, Security & Identity. Production adds a Team table.
+`db.teams` is a list of eight names: the six technical and first-line teams (Service Desk, Azure & Cloud, Modern Workplace, Dynamics & Power Platform, On-Premises & Infrastructure, Security & Identity) and the two business queues Sales and Account Management, which exist for routing (section 10.6). Production adds a Team table.
+
+**Tenant** (`db.tenants`, created by `Desk.saveTenant` or `Desk.importRecords`)
+
+| Field | Type | Description | Production type |
+|---|---|---|---|
+| id | string | Identifier, seed `tn1` to `tn5`; generated as `tn` plus random characters | uuid |
+| customerId | string | The customer the tenant belongs to | FK to Customer |
+| name | string | Display name of the tenant | string |
+| tenantId | string | Microsoft Entra tenant GUID | string, unique |
+| primaryDomain | string | Primary domain; used to match emails (section 10.2) | string |
+| domains | list of string | Further verified domains of the tenant | child table |
+| relationship | string | One of `Desk.RELATIONSHIPS` (CSP, CSP + GDAP, Advisor / DAP, Enterprise Agreement, Direct / no relationship) | enum |
+| notes | string | Free text | text |
+
+**Subscription** (`db.subscriptions`, created by `Desk.saveSubscription` or `Desk.importRecords`)
+
+| Field | Type | Description | Production type |
+|---|---|---|---|
+| id | string | Identifier, seed `sb1` to `sb11`; generated as `sb` plus random characters | uuid |
+| customerId | string | The customer that buys the subscription | FK to Customer |
+| tenantId | string or null | The tenant record it belongs to; cleared when that tenant is removed | FK to Tenant, nullable |
+| subscriptionId | string | Microsoft subscription GUID, used to match imports | string, unique |
+| offerName | string | Product or offer name, for example "Microsoft 365 E3" | string |
+| sku | string | Microsoft SKU or product ID, for example `SPE_E3` | string |
+| quantity | integer | Number of licences or units | integer |
+| status | string | One of `Desk.SUB_STATUSES`: Active, Suspended, Expired, Deleted, Pending | enum |
+| billingCycle | string | One of `Desk.BILLING_CYCLES`: Monthly, Annual, Triennial, One-time | enum |
+| term | string | Duration as an ISO period, for example `P1Y`; empty for one-time | string |
+| startDate, renewalDate | date | `yyyy-mm-dd`; renewal is the end of the commitment | date |
+| autoRenew | boolean | Whether the subscription renews automatically | boolean |
+
+**Settings** (`db.settings`, one object, edited under System Settings; section 6.11)
+
+| Field | Type | Description |
+|---|---|---|
+| plans | map of plan name to targets | One entry per plan, with `A` to `D`, each `{ response, resolution, cov }` in minutes and `24x7` or `business`. Read as `Desk.SLA_PLANS` |
+| defaultPlan | string | Plan used for a customer without one |
+| severities | map of `A` to `D` | `{ code, label, desc }`; read as `Desk.SEVERITIES` |
+| business | object | `{ startHour, endHour, days }`; days are 0 (Sunday) to 6 (Saturday) |
+| warnAt | number | Warning threshold, between 0.5 and 0.95 |
+| pauseStatuses | list of string | Statuses that pause the resolution clock |
+
+**Settings log** (`db.settingsLog`, newest first, at most 200 entries)
+
+| Field | Type | Description |
+|---|---|---|
+| at | timestamp | Time of the change |
+| actorId | string | Agent who made the change |
+| text | string | Human-readable description, for example "Changed warning threshold" |
+
+**Email** (`db.emails`, and the raw intake `db.inbound`) is described in section 10.7 and is not repeated here.
 
 **Ticket** (`db.tickets`, created by `Desk.createTicket`)
 
@@ -1008,7 +1090,7 @@ Proposed additions for production (not in the mockup): `reportedBy` (text, for n
 | from | timestamp | Start of the pause | datetime, UTC |
 | to | timestamp or null | End of the pause; null while open | datetime, UTC, nullable |
 
-**SLA plan** (`Desk.SLA_PLANS`, one row per plan and severity)
+**SLA plan** (`db.settings.plans`, read through `Desk.SLA_PLANS`; one row per plan and severity; editable, section 6.11)
 
 | Field | Type | Description | Production type |
 |---|---|---|---|
@@ -1018,7 +1100,7 @@ Proposed additions for production (not in the mockup): `reportedBy` (text, for n
 | resolution | integer | Resolution target in minutes, measured in the coverage (for example 1200 for 20 bh) | integer minutes |
 | cov | string | `24x7` or `business` | enum |
 
-Reference data in `store.js` (not stored per ticket): `Desk.SEVERITIES` (code, label, description), `Desk.STATUSES`, `Desk.PAUSE_STATUSES` (only Waiting on customer), `Desk.CASE_TYPES`, `Desk.BUSINESS` (start 8, end 18, Monday to Friday), `Desk.WARN_AT` (0.75).
+Reference data in `store.js` (not stored per ticket): `Desk.STATUSES`, `Desk.CASE_TYPES`, `Desk.EMAIL_STATUSES`, and the lists `Desk.RELATIONSHIPS`, `Desk.SUB_STATUSES` and `Desk.BILLING_CYCLES`. The values in `db.settings` are the editable part: `Desk.SEVERITIES` (code, label, description), `Desk.PAUSE_STATUSES` (delivered as Waiting on customer only), `Desk.BUSINESS` (delivered as 8 to 18, Monday to Friday) and `Desk.WARN_AT` (delivered as 0.75).
 
 ### 12.2 Entity relationship diagram
 
@@ -1040,6 +1122,11 @@ erDiagram
     TICKET |o--o{ EMAIL : "converted from or linked to"
     AGENT |o--o{ EMAIL : "picked up by"
     TEAM |o--o{ EMAIL : "queue"
+    CUSTOMER ||--o{ TENANT : "has"
+    CUSTOMER ||--o{ SUBSCRIPTION : "buys"
+    TENANT |o--o{ SUBSCRIPTION : "holds"
+    AGENT |o--o{ SETTINGS_LOG : "made change"
+    SETTINGS ||--o{ SLA_PLAN : "contains"
 
     CUSTOMER {
         string id PK
@@ -1048,7 +1135,43 @@ erDiagram
         string tenant
         string number
         string accountManagerId FK
+        string country
+        boolean active
         string notes
+    }
+    TENANT {
+        string id PK
+        string customerId FK
+        string name
+        string tenantId
+        string primaryDomain
+        string relationship
+        string notes
+    }
+    SUBSCRIPTION {
+        string id PK
+        string customerId FK
+        string tenantId FK
+        string subscriptionId
+        string offerName
+        string sku
+        int quantity
+        string status
+        string billingCycle
+        string term
+        string startDate
+        string renewalDate
+        boolean autoRenew
+    }
+    SETTINGS {
+        string defaultPlan
+        number warnAt
+        string pauseStatuses
+    }
+    SETTINGS_LOG {
+        datetime at
+        string actorId FK
+        string text
     }
     CONTACT {
         string id PK
@@ -1300,6 +1423,7 @@ Errors use standard HTTP codes. A refused ticket creation returns 403 with the r
 | Authorization on replies | Contacts may post only public messages, and only on tickets of their customer. Read-only contacts receive 403 |
 | Internal notes filtered server-side | The portal's data access returns a separate response shape with no internal messages and no internal history. Internal notes are never serialized for contacts, even when the client asks for them |
 | Role-based access | Permissions in section 3.2 enforced per endpoint; roles come from Entra groups or app roles; changes to roles are audited |
+| Settings and customer data | Changes to service-level settings (plans, targets, coverage, business hours, warning threshold, pause statuses) need the service desk admin role, checked on the server. Imports and edits of tenants and subscriptions need an account manager, team lead or administrator role (proposal, matching section 3.2) |
 | Audit log | Append-only table or service; records actor, timestamp, action, before and after values and reason for authorization and SLA changes; not editable by the application |
 | Authentication | MFA for workers through Conditional Access; MFA for customer contacts through Entra External ID policies; sessions expire; tokens are validated on every call |
 | Input handling | Server-side validation of all fields (length, enum values, catalogue membership); output encoding in the SPAs; file uploads limited in size and type |
@@ -1333,6 +1457,8 @@ These are proposals for the business owner to confirm. The numbers are assumptio
 ## 14. Implementation roadmap
 
 Each phase has deliverables and acceptance criteria. Acceptance criteria use the rules in `store.js` as the reference, so they can be tested directly.
+
+Status in the mockup: customer master data (section 4), CSV import, worker-side service-level settings (section 6.11) and appearance settings (section 11.4) exist in the mockup. Their production acceptance criteria are still open. Real sign-in, server-side enforcement, the Microsoft Graph mailbox connection, attachments, notifications and Partner Center API sync are not in the mockup.
 
 ### Phase 1: MVP (core ticket handling)
 
@@ -1372,6 +1498,7 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Teams integration beyond notifications (ticket from a Teams message to an agent) | An agent can open a ticket from a Teams message in a shared channel; the message is linked to the ticket |
 | Directory sync (Entra groups to team membership) | A user added to the Entra group of a team appears in that team within one hour |
 | Dynamics 365 or ERP link (optional) | Customer number is matched to the ERP account; invoices are visible to the account manager only |
+| Partner Center API sync for customers, tenants and subscriptions (replaces the CSV import as the normal source, section 4.8) | A scheduled sync creates and updates the same records as the CSV import, matched by the same keys; a changed subscription quantity is visible in the customer record within one day; the CSV import remains for corrections |
 | Outgoing replies from the shared mailbox (section 10.9) | A reply is sent through Microsoft Graph from the shared mailbox, appears in Sent Items, carries the ticket number in its subject, and is recorded in the email history |
 
 ### Phase 4: Reporting, knowledge base, CSAT and AI assist
@@ -1391,9 +1518,9 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | # | Question | Why it matters | Assumption in this document |
 |---|---|---|---|
 | Q1 | Company name, branding and logo. Is "Northwind" a placeholder for the final name? | Screens, emails, domain names and the Microsoft tenant | Placeholder "Northwind" |
-| Q2 | Real SLA numbers and contract plans. Are the Premium, Standard and Basic targets in section 6 final? Which contracts use which plan? | All SLA states depend on these | Values from `store.js` |
+| Q2 | Real SLA numbers and contract plans. Are the Premium, Standard and Basic targets in section 6 final? Which contracts use which plan? | All SLA states depend on these | Delivered values from `store.js`; staff can edit them in the mockup (section 6.11) |
 | Q3 | Business hours, time zones and holidays. Is business time based on Northwind's service calendar or the customer's time zone? Which holiday calendars (Germany by state, Norway, UK)? | Business-hour SLA calculation and due times | Mon to Fri 08:00 to 18:00 in one service time zone; no holidays |
-| Q4 | Customers without a plan. Should a ticket be refused until a plan is set? | The mockup silently uses Standard | Refuse ticket creation without a plan |
+| Q4 | Customers without a plan. Should a ticket be refused until a plan is set? | The mockup uses the default plan from the settings (Standard when delivered) | Refuse ticket creation without a plan |
 | Q5 | Maximum number of authorized contacts per contract. What values for Basic, Standard and Premium? Who may exceed the limit? | Authorization rule and customer cost | Recommended, numbers not set |
 | Q6 | Languages. Is German required from day one? Which language do customer notifications use? | Localization effort and email templates | English first; German second |
 | Q7 | Waiting on Microsoft. Should time spent waiting for Microsoft pause the resolution clock? | Commercial exposure and SLA credibility | Does not pause (mockup rule) |
@@ -1404,9 +1531,10 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Q12 | Visibility of tickets for read-only contacts. Do they see all company tickets, or only their own? | Privacy inside the customer company | All company tickets |
 | Q13 | Microsoft partner support contract. Which contract type (Unified, Premier, partner-led) covers escalations to Microsoft, and what severity mapping does it use? | Escalation workflow and cost of Microsoft cases | Unknown; workflow written generically |
 | Q14 | Billing and time tracking. Is time recorded per ticket and billed per hour, per plan or per block? | Reporting, invoicing and the Billing / Licensing case type | Not in the mockup; phase 4 |
-| Q15 | Existing tools to migrate from. Which ticket system, mailboxes and spreadsheets hold current tickets and contacts? | Data migration and history | Not migrated; new tickets only |
+| Q15 | Existing tools to migrate from. Which ticket system, mailboxes and spreadsheets hold current tickets and contacts? | Data migration and history | Tickets are not migrated, new tickets only. Customer master data can be loaded from CSV (section 4.8) |
 | Q16 | Build or buy. Is the custom build (section 13.2) preferred over Dynamics 365 Customer Service with Power Pages (section 13.3)? | Budget, timeline and team | Custom build as the reference architecture |
 | Q17 | Customer self-registration. Can customers register their own contacts, or does an account manager always create them? | Authorization and security | Account manager creates contacts |
+| Q18 | Partner Center source. Which Partner Center exports or API feed the customer, tenant and subscription data, and how often? Who checks the column mapping when Microsoft changes a report? | Column names vary by report and over time; wrong mappings create wrong subscriptions | CSV import with the column-mapping step; API sync in phase 3 |
 
 ---
 
@@ -1437,6 +1565,8 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Severity | A, B, C or D: the business impact of a ticket. Drives the SLA targets |
 | SLA | Service-level agreement: the targets for response and resolution |
 | SLA state | ok, warning, breached, met or paused, for each clock |
+| Subscription | A Microsoft offer bought by a customer, optionally for one of its tenants. Section 4.6 |
+| Tenant | A Microsoft Entra tenant of a customer, reached through the partner relationship. Section 4.6 |
 | Unread counter | Number of items per side (agent or customer) not yet seen, stored on the ticket |
 | Waiting on customer | Status that pauses the resolution clock |
 | Waiting on Microsoft | Status used while a Microsoft case is open. Does not pause the clock (mockup rule) |
