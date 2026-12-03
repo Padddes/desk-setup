@@ -1,0 +1,2 @@
+Customer number,Customer name,Tenant name,Tenant ID,Primary domain,Additional domains,Relationship
+K-1005,Contoso Bakery GmbH,Contoso Bakery,11111111-2222-3333-4444-555555555555,contosobakery.example,"contosobakery.onmicrosoft.example;contoso-shop.example",CSP + GDAP

@@ -20,6 +20,12 @@
   var FORM_KEYS = ['caseType', 'reason', 'environment', 'title', 'description', 'impact', 'phone', 'confirmA'];
   var ENVIRONMENTS = ['Production', 'Test', 'Development'];
   var SEV_CODES = ['A', 'B', 'C', 'D'];
+  var ICON = {
+    alert: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg>',
+    list: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>'
+  };
 
   var app, modalRoot, toastRoot;
   var ui, form, formErrors, drafts, replyErrors;   // view state kept in JS, not in the DOM
@@ -29,7 +35,7 @@
   var lastRouteKey = null;
 
   function resetState() {
-    ui = { scope: 'mine', group: 'all', q: '' };
+    ui = { scope: 'mine', group: 'all', q: '', hq: '', hqOpen: false };
     form = blankForm();
     formErrors = {};
     drafts = {};
@@ -56,6 +62,7 @@
     var t = c && id ? Desk.ticket(id) : null;
     return t && t.customerId === c.customerId ? t : null;
   }
+  function isOpen(t) { return t.status !== 'Resolved' && t.status !== 'Closed'; }
   function byUpdated(a, b) { return b.updatedAt - a.updatedAt; }
   function areas() { return (Desk.catalog && Desk.catalog.categories()) || []; }
   function areaName(id) {
@@ -70,17 +77,16 @@
     var s = Desk.SEVERITIES[code] || { label: code };
     return '<span class="sev ' + E(code) + '" title="' + E(s.label) + '">' + E(code) + '</span>';
   }
+  function prioText(code) {
+    var s = Desk.SEVERITIES[code] || { label: '' };
+    return '<span class="prio">' + sevChip(code) + '<span>' + E(code + ' - ' + s.label) + '</span></span>';
+  }
   function authBadge(c) {
     return canWrite(c) ? '<span class="badge ok">Authorized contact</span>' : '<span class="badge">Contact (read-only)</span>';
   }
   function agentReplies(t) {
     return t.messages.filter(function (m) { return m.authorType === 'agent' && !m.internal; });
   }
-  function greeting() {
-    var h = new Date().getHours();
-    return h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
-  }
-  function pad(n) { return (n < 10 ? '0' : '') + n; }
   function seg(opts, current, action) {
     return '<div class="seg" role="group">' + opts.map(function (o) {
       var on = o[0] === current;
@@ -131,28 +137,30 @@
     if (key !== lastRouteKey) { window.scrollTo(0, 0); lastRouteKey = key; } else { window.scrollTo(0, y); }
   }
   function shell(c) {
-    var cu = myCustomer(c), r = parseRoute(), body;
+    var cu = myCustomer(c), r = parseRoute(), body, band = '';
     if (r.name === 'tickets') body = ticketsView(c, cu);
     else if (r.name === 'ticket') body = ticketView(c, cu, r.id);
     else if (r.name === 'new') body = newView(c, cu);
     else if (r.name === 'contacts') body = contactsView(c, cu);
     else if (r.name === 'sla') body = slaView(cu);
-    else body = homeView(c, cu);
-    return topbar(c, cu, r) + '<main class="container page">' + body + '</main>' +
+    else { band = heroBand(c, cu); body = homeView(c, cu); }
+    return topbar(c, cu, r) + band + '<main class="container page">' + body + '</main>' +
       '<footer class="container foot">Northwind Service Desk · customer portal (demo) · Times are shown in your local time zone.</footer>';
+  }
+  function appearanceBtn() {
+    return '<button type="button" class="btn sm" data-appearance>Appearance</button>';
   }
   function topbar(c, cu, r) {
     var links = [['home', 'Home'], ['tickets', 'My tickets'], ['new', 'New ticket'], ['contacts', 'Contacts'], ['sla', 'Service levels']];
     var nav = links.map(function (l) {
       var active = r.name === l[0] || (r.name === 'ticket' && l[0] === 'tickets');
-      return '<a class="navlink' + (active ? ' active' : '') + '" href="#/' + l[0] + '">' + E(l[1]) + '</a>';
+      return '<a class="navlink' + (active ? ' active' : '') + '" href="#/' + l[0] + '"' + (active ? ' aria-current="page"' : '') + '>' + E(l[1]) + '</a>';
     }).join('');
     return '<header class="topbar"><div class="topbar-in container">' +
-      '<div class="brand"><span class="brand-mark">N</span><div><div class="brand-name">Northwind Service Desk</div>' +
-      '<div class="brand-sub">' + E(cu.name) + '</div></div></div>' +
+      '<a class="brand" href="#/home"><span class="brand-mark" aria-hidden="true">N</span><span class="brand-name">Northwind Service Desk</span></a>' +
       '<nav class="nav" aria-label="Main">' + nav + '</nav>' +
-      '<div class="userbox"><span class="user-name">' + E(c.name) + '</span>' + authBadge(c) +
-      '<button type="button" class="btn sm ghost" data-action="signout">Sign out</button></div>' +
+      '<div class="userbox"><span class="user-name">' + E(c.name) + '</span>' + authBadge(c) + appearanceBtn() +
+      '<button type="button" class="btn sm" data-action="signout">Sign out</button></div>' +
       '</div></header>';
   }
   function unauthNotice(cu) {
@@ -173,11 +181,12 @@
           '</button>';
       }).join('');
       return '<section class="signin-group"><div class="row wrap"><h2>' + E(cu.name) + '</h2>' +
-        '<span class="badge brand">' + E(planOf(cu)) + ' plan</span></div><div class="pick-grid">' + picks + '</div></section>';
+        '<span class="badge info">' + E(planOf(cu)) + ' plan</span></div><div class="pick-grid">' + picks + '</div></section>';
     }).join('');
     return '<div class="signin">' +
-      '<header class="topbar"><div class="topbar-in container"><div class="brand"><span class="brand-mark">N</span><div>' +
-      '<div class="brand-name">Northwind Service Desk</div><div class="brand-sub">Customer portal</div></div></div></div></header>' +
+      '<header class="topbar"><div class="topbar-in container">' +
+      '<a class="brand" href="#/home"><span class="brand-mark" aria-hidden="true">N</span><span class="brand-name">Northwind Service Desk</span></a>' +
+      '<span class="brand-sub">Customer portal</span><span class="spacer"></span>' + appearanceBtn() + '</div></header>' +
       '<main class="container page"><div class="page-head"><div><h1>Demo sign-in – choose a contact</h1>' +
       '<p class="muted">Pick the person you want to act as. Only authorized contacts can open new tickets.</p></div></div>' +
       '<div class="notice">This is a demo sign-in. In production, customers sign in with <strong>Microsoft Entra ID</strong> ' +
@@ -185,68 +194,92 @@
       groups + '</main></div>';
   }
 
-  /* ---------- home ---------- */
-  function tile(n, label, tone, group) {
-    return '<button type="button" class="tile ' + tone + '" data-action="go" data-route="tickets" data-group="' + group + '">' +
-      '<span class="tile-num">' + n + '</span><span class="tile-label">' + E(label) + '</span></button>';
+  /* ---------- home: hero band, action cards, lists ---------- */
+  function ticketMatches(cu, q) {
+    q = (q || '').trim().toLowerCase();
+    if (!q) return [];
+    return Desk.ticketsOf(cu.id).filter(function (t) {
+      return [t.id, t.title, t.product].join(' ').toLowerCase().indexOf(q) !== -1;
+    }).sort(byUpdated);
   }
-  function updateRow(t) {
-    return '<a class="update-row" href="#/ticket/' + E(t.id) + '"><span class="count" title="New updates">' + t.unreadCustomer + '</span>' +
-      '<span class="update-main"><strong>' + E(t.title) + '</strong><span class="small muted">' + E(t.id) + ' · ' +
-      E(t.product || 'Microsoft') + ' · ' + E(Desk.fmtAgo(t.updatedAt)) + '</span></span>' + statusBadge(t.status) + '</a>';
-  }
-  function planCard(cu) {
-    var plan = Desk.SLA_PLANS[planOf(cu)], am = cu.accountManagerId ? Desk.agent(cu.accountManagerId) : null;
-    var rows = SEV_CODES.map(function (code) {
-      var tg = plan[code];
-      return '<li class="plan-row">' + sevChip(code) + '<span class="plan-txt"><strong>' + E(Desk.SEVERITIES[code].label) + '</strong>' +
-        '<span class="small muted">First response ' + E(Desk.fmtMinutes(tg.response)) + ' · Resolution ' + E(Desk.fmtMinutes(tg.resolution)) +
-        ' · ' + E(covText(tg.cov)) + '</span></span></li>';
+  function heroResults(cu) {
+    var hits = ticketMatches(cu, ui.hq), q = ui.hq.trim();
+    var rows = hits.slice(0, 6).map(function (t) {
+      return '<button type="button" class="hr-item" data-action="open" data-id="' + E(t.id) + '">' +
+        '<span class="hr-id">' + E(t.id) + '</span><span class="hr-title">' + E(t.title) + '</span>' + statusBadge(t.status) + '</button>';
     }).join('');
-    return '<section class="card"><div class="card-h"><h2>Your support plan</h2><span class="spacer"></span>' +
-      '<span class="badge brand">' + E(planOf(cu)) + '</span></div><div class="card-b stack">' +
-      '<ul class="plan-list">' + rows + '</ul>' +
-      '<p class="small muted">Account manager: ' + (am ? '<strong>' + E(am.name) + '</strong> · <a href="mailto:' + E(am.email) + '">' + E(am.email) + '</a>' : '–') + '</p>' +
-      '<a href="#/sla">Full service level details</a></div></section>';
+    if (!hits.length) return '<div class="hr-empty">No tickets match “' + E(q) + '”.</div>';
+    var foot = hits.length > 6 ? 'Showing 6 of ' + hits.length + '. Keep typing to narrow the list.' : 'Press Enter to open the first result.';
+    return rows + '<div class="hr-foot">' + E(foot) + '</div>';
+  }
+  function heroBand(c, cu) {
+    var show = ui.hqOpen && ui.hq.trim() !== '';
+    return '<section class="hero-band"><div class="container hero-in">' +
+      '<h1>How can we help?</h1>' +
+      '<p class="hero-sub">Northwind Support for ' + E(cu.name) + '</p>' +
+      '<div class="hero-search" role="search">' + ICON.search +
+      '<input type="search" id="hero-q" data-field="hq" value="' + E(ui.hq) + '" autocomplete="off" aria-controls="hero-results" ' +
+      'placeholder="Search your tickets by number, title or product" aria-label="Search your tickets by number, title or product">' +
+      '<div class="hero-results" id="hero-results"' + (show ? '' : ' hidden') + '>' + (show ? heroResults(cu) : '') + '</div>' +
+      '</div></div></section>';
+  }
+  function actionCard(route, icon, title, text, meta, disabled) {
+    return '<button type="button" class="action-card" data-action="go" data-route="' + route + '"' +
+      (disabled ? ' disabled aria-disabled="true" title="Only authorized contacts can open tickets"' : '') + '>' +
+      '<span class="ac-ico">' + icon + '</span><span class="ac-title">' + E(title) + '</span>' +
+      '<span class="ac-text">' + E(text) + '</span><span class="ac-meta">' + E(meta) + '</span></button>';
+  }
+  function miniRow(t) {
+    var unread = t.unreadCustomer > 0;
+    return '<li class="mini-row' + (unread ? ' unread' : '') + '">' +
+      '<a class="mini-id" href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a>' +
+      '<span class="mini-title">' + (unread ? '<span class="count" title="New updates">' + t.unreadCustomer + '</span>' : '') + E(t.title) + '</span>' +
+      '<span class="mini-state">' + statusBadge(t.status) + '</span>' +
+      '<span class="mini-time small muted">' + E(Desk.fmtAgo(t.updatedAt)) + '</span></li>';
   }
   function homeView(c, cu) {
     var list = Desk.ticketsOf(cu.id);
-    var openN = list.filter(function (t) { return t.status !== 'Resolved' && t.status !== 'Closed'; }).length;
+    var openList = list.filter(isOpen).sort(byUpdated);
+    var openN = openList.length;
     var awaitingN = list.filter(function (t) { return t.status === 'Waiting on customer'; }).length;
     var since = Date.now() - 30 * DAY;
     var resolvedN = list.filter(function (t) {
       return (t.status === 'Resolved' || t.status === 'Closed') && (t.resolvedAt || 0) >= since;
     }).length;
-    var updates = list.filter(function (t) { return t.unreadCustomer > 0; }).sort(byUpdated);
-    var canNew = canWrite(c);
-    return '<section class="card hero"><div class="hero-text">' +
-      '<h1>' + greeting() + ', ' + E(c.name) + '</h1>' +
-      '<p class="muted">Here is what is happening with your Microsoft support at ' + E(cu.name) + '.</p></div>' +
-      '<div class="hero-cta"><button type="button" class="btn primary lg" data-action="go" data-route="new"' +
-      (canNew ? '' : ' disabled title="Only authorized contacts can open tickets"') + '>Report a problem or ask a question</button>' +
-      '<span class="small muted">' + (canNew ? 'Tell us what happened. We reply within your plan’s first-response target.' :
-        'Read-only access: an authorized contact of your company can open tickets for you.') + '</span></div></section>' +
-      (canNew ? '' : unauthNotice(cu)) +
-      '<section class="tiles">' + tile(openN, 'Open tickets', '', 'open') +
-      tile(awaitingN, 'Awaiting your reply', 'warn', 'awaiting') +
-      tile(resolvedN, 'Resolved in the last 30 days', 'ok', 'closed') + '</section>' +
-      '<div class="two-col"><section class="card"><div class="card-h"><h2>Updates for you</h2><span class="spacer"></span>' +
-      '<span class="muted small">' + updates.length + ' with new activity</span></div>' +
-      (updates.length ? '<div class="update-list">' + updates.map(updateRow).join('') + '</div>' :
-        '<div class="empty">No new updates. You are all caught up.</div>') + '</section>' +
-      planCard(cu) + '</div>';
+    var canNew = canWrite(c), plan = Desk.SLA_PLANS[planOf(cu)], am = cu.accountManagerId ? Desk.agent(cu.accountManagerId) : null;
+    var cards = '<div class="action-cards">' +
+      actionCard('new', ICON.alert, 'Report an issue', 'Tell us what is wrong or what you need.', canNew ? 'Start a new ticket' : 'Authorized contacts only', !canNew) +
+      actionCard('tickets', ICON.list, 'My tickets', 'Follow the progress of your requests.', openN + ' open', false) +
+      actionCard('sla', ICON.clock, 'Service levels', 'Response and resolution targets for your plan.', planOf(cu) + ' plan', false) +
+      '</div>';
+    var shown = openList.slice(0, 8);
+    var listCard = '<section class="card"><div class="card-h"><h2>My open tickets</h2><span class="spacer"></span>' +
+      '<a class="small" href="#/tickets">View all tickets</a></div>' +
+      (shown.length ? '<ul class="mini-list">' + shown.map(miniRow).join('') + '</ul>' :
+        '<div class="empty">No open tickets. You are all caught up.</div>') + '</section>';
+    var planCard = '<section class="card"><div class="card-h"><h2>Your support plan</h2><span class="spacer"></span>' +
+      '<span class="badge info">' + E(planOf(cu)) + '</span></div><div class="card-b">' +
+      '<p class="small muted plan-sum">Critical (A) first response ' + E(Desk.fmtMinutes(plan.A.response)) + ', High (B) ' +
+      E(Desk.fmtMinutes(plan.B.response)) + '.</p>' +
+      '<dl class="stat-rows">' +
+      '<div><dt>Open</dt><dd>' + openN + '</dd></div>' +
+      '<div><dt>Awaiting your reply</dt><dd>' + awaitingN + '</dd></div>' +
+      '<div><dt>Resolved in last 30 days</dt><dd>' + resolvedN + '</dd></div></dl>' +
+      '<p class="small muted">Account manager: ' + (am ? '<strong>' + E(am.name) + '</strong> · <a href="mailto:' + E(am.email) + '">' + E(am.email) + '</a>' : '–') + '</p>' +
+      '<a class="small" href="#/sla">Full service level details</a></div></section>';
+    return cards + (canNew ? '' : unauthNotice(cu)) +
+      '<div class="two-col">' + listCard + planCard + '</div>';
   }
 
   /* ---------- tickets list ---------- */
   function ticketRow(t) {
     var unread = t.unreadCustomer > 0;
     return '<tr class="click' + (unread ? ' unread' : '') + '" data-action="open" data-id="' + E(t.id) + '">' +
-      '<td>' + (unread ? '<span class="count" title="New updates">' + t.unreadCustomer + '</span>' : '') + '</td>' +
-      '<td class="mono nowrap"><a href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a></td>' +
-      '<td>' + sevChip(t.severity) + '</td>' +
-      '<td class="title-cell">' + E(t.title) + '</td>' +
+      '<td class="nowrap"><a class="ticket-no" href="#/ticket/' + E(t.id) + '">' + E(t.id) + '</a></td>' +
+      '<td class="title-cell">' + (unread ? '<span class="count" title="New updates">' + t.unreadCustomer + '</span> ' : '') + E(t.title) + '</td>' +
+      '<td class="nowrap">' + prioText(t.severity) + '</td>' +
+      '<td class="nowrap">' + statusBadge(t.status) + '</td>' +
       '<td class="hide-sm">' + E(t.product || '–') + '</td>' +
-      '<td>' + statusBadge(t.status) + '</td>' +
       '<td class="hide-sm nowrap">' + E(Desk.authorName('contact', t.contactId)) + '</td>' +
       '<td class="nowrap muted" title="' + E(Desk.fmtDate(t.updatedAt)) + '">' + E(Desk.fmtAgo(t.updatedAt)) + '</td></tr>';
   }
@@ -262,20 +295,24 @@
       return hay.indexOf(q) !== -1;
     }).sort(byUpdated);
     var rows = list.map(ticketRow).join('');
-    return '<div class="page-head"><div><h1>' + (ui.scope === 'all' ? 'All company tickets' : 'My tickets') + '</h1>' +
-      '<p class="muted">Requests for ' + E(cu.name) + '. Select a row to read the conversation.</p></div>' +
-      '<button type="button" class="btn primary" data-action="go" data-route="new"' +
+    var n = list.length;
+    return (canWrite(c) ? '' : unauthNotice(cu)) +
+      '<section class="card list-card">' +
+      '<div class="list-head"><div class="list-title"><h1>' + (ui.scope === 'all' ? 'All company tickets' : 'My tickets') + '</h1>' +
+      '<span class="list-count">(' + n + ')</span>' +
+      '<button type="button" class="btn primary sm" data-action="go" data-route="new"' +
       (canWrite(c) ? '' : ' disabled title="Only authorized contacts can open tickets"') + '>New ticket</button></div>' +
-      (canWrite(c) ? '' : unauthNotice(cu)) +
-      '<section class="card"><div class="card-b stack"><div class="toolbar">' +
+      '<div class="list-filters">' +
       seg([['mine', 'My tickets'], ['all', 'All company tickets']], ui.scope, 'scope') +
-      '<input type="search" id="q" data-field="q" value="' + E(ui.q) + '" placeholder="Search by ID, title or product" aria-label="Search tickets">' +
-      '</div><div class="toolbar">' + seg(GROUPS, ui.group, 'group') + '</div></div>' +
-      '<div class="table-wrap">' + (list.length ?
-        '<table class="tbl"><thead><tr><th></th><th>ID</th><th>Sev.</th><th>Title</th><th class="hide-sm">Product</th>' +
-        '<th>Status</th><th class="hide-sm">Requested by</th><th>Last update</th></tr></thead><tbody>' + rows + '</tbody></table>' :
+      '<input type="search" id="q" data-field="q" value="' + E(ui.q) + '" placeholder="Search by number, title or product" aria-label="Search tickets">' +
+      seg(GROUPS, ui.group, 'group') + '</div></div>' +
+      '<div class="table-wrap">' + (n ?
+        '<table class="tbl list-tbl"><thead><tr><th>Number</th><th>Short description</th><th>Priority</th><th>State</th>' +
+        '<th class="hide-sm">Product</th><th class="hide-sm">Requested by</th><th>Updated</th></tr></thead><tbody>' + rows + '</tbody></table>' :
         '<div class="empty">No tickets match these filters.</div>') +
-      '</div></section>';
+      '</div>' +
+      (n ? '<div class="list-foot">Rows 1 - ' + n + ' of ' + n + '</div>' : '') +
+      '</section>';
   }
 
   /* ---------- ticket detail ---------- */
@@ -288,10 +325,18 @@
   }
   function messageHtml(c, m) {
     var mine = m.authorType === 'contact' && m.authorId === c.id;
-    var name = m.authorType === 'agent' ? Desk.authorName('agent', m.authorId) : Desk.authorName('contact', m.authorId);
-    var who = m.authorType === 'agent' ? name + ' · Northwind Support' : (mine ? 'You' : name);
+    var name, role;
+    if (m.authorType === 'agent') {
+      name = Desk.authorName('agent', m.authorId);
+      role = 'Northwind Support';
+    } else {
+      var ct = Desk.contact(m.authorId);
+      name = Desk.authorName('contact', m.authorId);
+      role = mine ? 'You' : (ct && ct.role) || 'Customer contact';
+    }
     return '<div class="msg' + (mine ? ' mine' : '') + '"><span class="avatar">' + E(Desk.initials(name)) + '</span>' +
-      '<div class="msg-body"><div class="meta">' + E(who) + ' · ' + E(Desk.fmtDate(m.at)) + '</div>' +
+      '<div class="msg-body"><div class="meta"><span class="msg-name">' + E(name) + '</span> · ' + E(role) + ' · ' + E(Desk.fmtDate(m.at)) +
+      (m.via === 'email' ? '<span class="tag">sent by email</span>' : '') + '</div>' +
       '<div class="bubble">' + E(m.body) + '</div></div></div>';
   }
   function conversationCard(c, cu, t, writer, requester) {
@@ -301,8 +346,8 @@
       var txt = eventText(h);
       if (txt) items.push({ at: h.at, text: txt });
     });
-    items.sort(function (a, b) { return a.at - b.at; });
-    var thread = items.map(function (it) {
+    items.sort(function (a, b) { return b.at - a.at; }); // newest first
+    var stream = items.map(function (it) {
       return it.msg ? messageHtml(c, it.msg) : '<div class="event">' + E(it.text) + ' · ' + E(Desk.fmtDate(it.at)) + '</div>';
     }).join('') || '<div class="empty">No messages yet.</div>';
     var composer;
@@ -313,15 +358,15 @@
       composer = '<div class="notice">This ticket is closed. Please open a new ticket if you need further help.</div>';
     } else {
       composer = '<div class="composer field-wrap' + (replyErrors.reply ? ' has-error' : '') + '">' +
-        '<label class="field" for="reply">Your reply</label>' +
-        '<textarea id="reply" data-field="reply" data-id="' + E(t.id) + '" placeholder="Write a reply to our engineers">' +
+        '<label class="sr-only" for="reply">Your message</label>' +
+        '<textarea id="reply" data-field="reply" data-id="' + E(t.id) + '" placeholder="Type your message here…">' +
         E(drafts[t.id] || '') + '</textarea>' +
         '<div class="field-err" data-err="reply">' + E(replyErrors.reply || '') + '</div>' +
-        '<div class="row wrap"><span class="small muted">Press Ctrl+Enter to send</span><span class="spacer"></span>' +
-        '<button type="button" class="btn primary" data-action="send-reply" data-id="' + E(t.id) + '">Send reply</button></div></div>';
+        '<div class="row wrap composer-foot"><span class="small muted">Ctrl+Enter to post</span><span class="spacer"></span>' +
+        '<button type="button" class="btn primary" data-action="send-reply" data-id="' + E(t.id) + '">Post</button></div></div>';
     }
-    return '<section class="card"><div class="card-h"><h2>Conversation</h2></div><div class="card-b stack">' +
-      '<div class="thread">' + thread + '</div>' + composer + '</div></section>';
+    return '<section class="card"><div class="card-h"><h2>Activity</h2></div><div class="card-b stack">' +
+      composer + '<div class="thread">' + stream + '</div></div></section>';
   }
   function stepper(t) {
     var idx = STEP_INDEX[t.status];
@@ -349,7 +394,7 @@
       ['Assigned engineer', assigneeName(t)]
     ];
     if (t.msCaseNumber) rows.push(['Microsoft case no.', t.msCaseNumber]);
-    return '<section class="card"><div class="card-h"><h2>Details</h2></div><div class="card-b"><dl class="kv">' +
+    return '<section class="card"><div class="card-h"><h2>Ticket details</h2></div><div class="card-b"><dl class="kv">' +
       rows.map(function (r) { return '<dt>' + E(r[0]) + '</dt><dd>' + E(r[1]) + '</dd>'; }).join('') +
       '</dl></div></section>';
   }
@@ -391,8 +436,8 @@
         actionBtn('resolve', t.id, 'Mark as resolved', 'primary');
       acts += actionBtn('sev-modal', t.id, 'Request severity change');
     }
-    var head = '<section class="card ticket-head"><div class="card-b stack">' +
-      '<div class="row wrap">' + sevChip(t.severity) + '<span class="mono muted">' + E(t.id) + '</span>' + statusBadge(t.status) +
+    var head = '<section class="card ticket-head"><div class="card-b">' +
+      '<div class="th-top"><span class="th-num">' + E(t.id) + '</span>' + statusBadge(t.status) + sevChip(t.severity) +
       '<span class="small muted">' + E((Desk.SEVERITIES[t.severity] || { label: t.severity }).label) + ' severity</span></div>' +
       '<h1 class="ticket-title">' + E(t.title) + '</h1>' +
       '<p class="small muted">Opened ' + E(Desk.fmtDate(t.createdAt)) + ' by ' + E(Desk.authorName('contact', t.contactId)) +
@@ -414,7 +459,7 @@
         '" aria-pressed="' + (on ? 'true' : 'false') + '">' +
         '<span class="sev-head"><span class="sev ' + code + '">' + code + '</span><strong>' + E(s.label) + '</strong></span>' +
         '<span class="small sev-desc">' + E(s.desc) + '</span>' +
-        '<span class="sev-targets small"><span>First response <b>' + E(Desk.fmtMinutes(tg.response)) + '</b></span>' +
+        '<span class="sev-targets"><span>First response <b>' + E(Desk.fmtMinutes(tg.response)) + '</b></span>' +
         '<span>Resolution <b>' + E(Desk.fmtMinutes(tg.resolution)) + '</b></span>' +
         '<span>Coverage <b>' + E(covText(tg.cov)) + '</b></span></span></button>';
     }).join('');
@@ -422,11 +467,10 @@
   function fieldErr(key) { return '<div class="field-err" data-err="' + key + '">' + E(formErrors[key] || '') + '</div>'; }
   function wrapClass(key) { return 'field-wrap' + (formErrors[key] ? ' has-error' : ''); }
   function newView(c, cu) {
-    var head = '<div class="page-head"><div><h1>Report a problem or ask a question</h1>' +
-      '<p class="muted">Three short steps. Your request goes straight to the Northwind service desk.</p></div></div>';
     if (!canWrite(c)) {
-      return head + unauthNotice(cu) +
-        '<section class="card empty"><p>You can follow your company’s existing requests under <a href="#/tickets">My tickets</a>.</p></section>';
+      return '<section class="card form-panel"><div class="card-h"><h2>Report an issue</h2></div><div class="form-body">' +
+        unauthNotice(cu) +
+        '<p class="muted">You can follow your company’s existing requests under <a href="#/tickets">My tickets</a>.</p></div></section>';
     }
     var f = form, cats = areas();
     var areaCards = cats.map(function (a) {
@@ -446,30 +490,31 @@
     var envOpts = '<option value="">Select…</option>' + ENVIRONMENTS.map(function (e) {
       return '<option value="' + E(e) + '"' + (f.environment === e ? ' selected' : '') + '>' + E(e) + '</option>';
     }).join('');
-    return head + '<form class="stack" data-form="new" novalidate>' +
-      '<section class="card form-section"><div class="section-title"><span class="step-badge">1</span><div>' +
-      '<h2>What is it about?</h2><p class="small muted">Choose the type of request, the Microsoft area and the product.</p></div></div>' +
+    return '<form class="card form-panel" data-form="new" novalidate>' +
+      '<div class="card-h"><h2>Report an issue</h2><span class="spacer"></span><span class="small muted">Your name and email come from your contact profile</span></div>' +
+      '<div class="form-body">' +
+      '<p class="muted small form-intro">Three short steps. Your request goes straight to the Northwind service desk.</p>' +
+      '<div class="form-section"><h3 class="fs-title"><span class="step-no">1</span>What is it about?</h3>' +
       '<div class="' + wrapClass('caseType') + '"><label class="field" for="f-caseType">Type of request</label>' +
       '<select id="f-caseType" data-field="caseType">' + caseOpts + '</select>' + fieldErr('caseType') + '</div>' +
-      '<div class="' + wrapClass('categoryId') + '"><span class="field-label">Microsoft area</span>' +
-      '<div class="choice-grid" role="group" aria-label="Microsoft area">' + areaCards + '</div>' + fieldErr('categoryId') + '</div>' +
+      '<div class="' + wrapClass('categoryId') + '"><span class="field-label" id="area-label">Microsoft area</span>' +
+      '<div class="choice-grid" role="group" aria-labelledby="area-label">' + areaCards + '</div>' + fieldErr('categoryId') + '</div>' +
       '<div class="form-two">' +
       '<div class="' + wrapClass('product') + '"><label class="field" for="f-product">Product</label>' +
       '<select id="f-product" data-field="product"' + (f.categoryId ? '' : ' disabled') + '>' + prodOpts + '</select>' + fieldErr('product') + '</div>' +
       '<div class="' + wrapClass('reason') + '"><label class="field" for="f-reason">Reason</label>' +
       '<select id="f-reason" data-field="reason"' + (f.product ? '' : ' disabled') + '>' + reasonOpts + '</select>' + fieldErr('reason') + '</div>' +
-      '</div></section>' +
-      '<section class="card form-section"><div class="section-title"><span class="step-badge">2</span><div>' +
-      '<h2>How urgent is it?</h2><p class="small muted">Targets shown are for your ' + E(planOf(cu)) + ' plan. ' +
-      'Choose the severity that matches the business impact.</p></div></div>' +
+      '</div></div>' +
+      '<div class="form-section"><h3 class="fs-title"><span class="step-no">2</span>How urgent is it?</h3>' +
+      '<p class="small muted">Targets shown are for your ' + E(planOf(cu)) + ' plan. ' +
+      'Choose the severity that matches the business impact.</p>' +
       '<div class="sev-grid">' + sevCards(cu) + '</div>' + fieldErr('severity') +
       (f.severity === 'A' ? '<div class="' + wrapClass('confirmA') + '"><label class="check">' +
         '<input type="checkbox" id="f-confirmA" data-field="confirmA"' + (f.confirmA ? ' checked' : '') + '>' +
         '<span>I confirm this is a production-down situation and a contact is available 24x7</span></label>' +
         fieldErr('confirmA') + '</div>' : '') +
-      '</section>' +
-      '<section class="card form-section"><div class="section-title"><span class="step-badge">3</span><div>' +
-      '<h2>Tell us more</h2><p class="small muted">Describe what you see and who is affected.</p></div></div>' +
+      '</div>' +
+      '<div class="form-section"><h3 class="fs-title"><span class="step-no">3</span>Tell us more</h3>' +
       '<div class="' + wrapClass('title') + '"><label class="field" for="f-title">Short title</label>' +
       '<input type="text" id="f-title" data-field="title" maxlength="140" value="' + E(f.title) + '" placeholder="e.g. Users cannot open shared mailboxes since 08:00">' +
       fieldErr('title') + '</div>' +
@@ -483,10 +528,10 @@
       '<select id="f-environment" data-field="environment">' + envOpts + '</select>' + fieldErr('environment') + '</div>' +
       '<div class="' + wrapClass('phone') + '"><label class="field" for="f-phone">Callback phone <span class="hint">(optional)</span></label>' +
       '<input type="tel" id="f-phone" data-field="phone" value="' + E(f.phone) + '" placeholder="+44 20 0000 0000">' + fieldErr('phone') + '</div></div>' +
-      '</section>' +
-      '<div class="row wrap form-actions"><span class="small muted">Your name and email are taken from your contact profile.</span>' +
-      '<span class="spacer"></span><a class="btn ghost" href="#/tickets">Cancel</a>' +
-      '<button type="submit" class="btn primary">Submit request</button></div></form>';
+      '</div>' +
+      '</div>' +
+      '<div class="modal-f form-footer"><a class="btn" href="#/tickets">Cancel</a>' +
+      '<button type="submit" class="btn primary">Submit</button></div></form>';
   }
   function validateNew() {
     var f = form, e = {};
@@ -597,6 +642,7 @@
       '</strong>, so time spent waiting for your answer is not counted. It resumes as soon as you reply.</li>' +
       '</ul></div></section></div>';
   }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
 
   /* ---------- modal: request severity change ---------- */
   function openSeverity(id) {
@@ -691,7 +737,7 @@
     drafts[id] = '';            // clear before the mutation re-renders the view
     delete replyErrors.reply;
     Desk.addMessage(id, { authorType: 'contact', authorId: c.id, body: body, internal: false });
-    toast('Reply sent on ' + id + '.');
+    toast('Reply posted on ' + id + '.');
     var ta = document.getElementById('reply');
     if (ta) ta.focus();
   }
@@ -753,7 +799,7 @@
       if (el.getAttribute('data-group')) ui.group = el.getAttribute('data-group');
       goTo(el.getAttribute('data-route'));
     },
-    open: function (el) { goTo('ticket/' + el.getAttribute('data-id')); },
+    open: function (el) { ui.hq = ''; ui.hqOpen = false; goTo('ticket/' + el.getAttribute('data-id')); },
     scope: function (el) { ui.scope = el.getAttribute('data-value'); render(); },
     group: function (el) { ui.group = el.getAttribute('data-value'); render(); },
     'pick-area': function (el) {
@@ -802,6 +848,10 @@
       clearErr('reply');
       return;
     }
+    if (f === 'hq') {
+      if (!isChange) { ui.hq = el.value; ui.hqOpen = true; render(); }
+      return;
+    }
     if (f === 'q') {
       if (!isChange) { ui.q = el.value; render(); }
       return;
@@ -826,6 +876,24 @@
       if (wrap) wrap.classList.remove('has-error');
     }
   }
+  /* hero search dropdown: shown while the search box has focus and text; toggled in place so clicks are not lost */
+  function setHeroOpen(on) {
+    var box = document.getElementById('hero-results');
+    if (box) box.hidden = !on;
+  }
+  function heroKey(e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      var first = document.querySelector('#hero-results .hr-item');
+      if (first) first.click();
+    } else if (e.key === 'ArrowDown') {
+      var item = document.querySelector('#hero-results .hr-item');
+      if (item) { e.preventDefault(); item.focus(); }
+    } else if (e.key === 'Escape') {
+      ui.hqOpen = false;
+      setHeroOpen(false);
+    }
+  }
 
   function wire() {
     document.addEventListener('click', onClick);
@@ -837,8 +905,16 @@
         submitNew();
       }
     });
+    document.addEventListener('focusin', function (e) {
+      if (e.target && e.target.id === 'hero-q') { ui.hqOpen = true; setHeroOpen(ui.hq.trim() !== ''); }
+    });
+    document.addEventListener('focusout', function (e) {
+      var to = e.relatedTarget;
+      if (e.target && e.target.id === 'hero-q' && !(to && to.closest && to.closest('.hero-search'))) { ui.hqOpen = false; setHeroOpen(false); }
+    });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && modal) { closeModal(); return; }
+      if (e.target && e.target.id === 'hero-q') { heroKey(e); return; }
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.id === 'reply') {
         e.preventDefault();
         sendReply(e.target.getAttribute('data-id'));

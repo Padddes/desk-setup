@@ -37,4 +37,4 @@ Tests: `node tools/test-api.js` covers the API logic.
 
 ## What is mocked
 
-This is a mockup with fictional companies and people. Choosing a person in the app is not authentication, e-mail notifications, attachments and the Microsoft support integration are not implemented, and the authorized-contact rule and the hiding of internal notes are enforced in the browser only. A production system must enforce them on the server – see section 12 of the concept. Do not put real customer data into a deployed copy.
+This is a mockup with fictional companies and people. Choosing a person in the app is not authentication, e-mail notifications, attachments and the Microsoft support integration are not implemented, and the authorized-contact rule and the hiding of internal notes are enforced in the browser only. A production system must enforce them on the server – see section 13 of the concept. Do not put real customer data into a deployed copy.

@@ -66,6 +66,11 @@
     if (!db.emails) db.emails = [];
     if (!db.nextEmail) db.nextEmail = 1001;
     if (!db.inbound) db.inbound = [];
+    if (!db.subscriptions) db.subscriptions = [];
+    if (!db.tenants) { // older data kept one domain per customer
+      db.tenants = [];
+      db.customers.forEach(function (c) { if (c.tenant) db.tenants.push({ id: 'tn-' + c.id, customerId: c.id, name: c.name, tenantId: '', primaryDomain: c.tenant, domains: [], relationship: 'CSP', notes: '' }); });
+    }
     ['Sales', 'Account Management'].forEach(function (q) { if (db.teams.indexOf(q) === -1) db.teams.push(q); });
     return db;
   }
@@ -355,7 +360,7 @@
   function triage(db, raw, at) {
     var addr = String((raw.from && raw.from.address) || '').trim().toLowerCase(), domain = addr.split('@')[1] || '';
     var contact = db.contacts.filter(function (c) { return c.email.toLowerCase() === addr; })[0] || null;
-    var cust = contact ? by(db.customers, contact.customerId) : db.customers.filter(function (c) { return c.tenant && c.tenant.toLowerCase() === domain; })[0] || null;
+    var cust = contact ? by(db.customers, contact.customerId) : customerByDomain(db, domain);
     var e = {
       id: 'EM-' + (db.nextEmail++), receivedAt: at, mailbox: raw.to || Desk.MAILBOX,
       from: { name: (raw.from && raw.from.name) || addr, address: addr }, subject: raw.subject || '(no subject)', body: raw.body || '',
@@ -369,7 +374,8 @@
     if (t) {
       e.mentionsTicketId = t.id;
       // A reply from a known contact of the ticket's customer is threaded into the ticket automatically.
-      if (contact && t.customerId === contact.customerId && t.status !== 'Closed') attach(e, t, at, true);
+      // (only authorized contacts and the original requester – others stay in the queue for an agent to decide)
+      if (contact && t.customerId === contact.customerId && t.status !== 'Closed' && (contact.authorized || contact.id === t.contactId)) attach(e, t, at, true);
     }
     db.emails.unshift(e);
     return e;
@@ -459,9 +465,137 @@
   Desk.saveCustomer = function (c) {
     var db = load();
     if (c.id) Object.assign(Desk.customer(c.id), c);
-    else { c.id = uid('cu'); db.customers.push(c); }
+    else { c.id = uid('cu'); if (c.active === undefined) c.active = true; db.customers.push(c); }
     save(); return c;
   };
+
+  /* ---------- customer master data: customers, tenants, subscriptions ----------
+   * customer:     { id, number, name, plan, accountManagerId, country, notes, active }
+   * tenant:       { id, customerId, name, tenantId (Microsoft Entra tenant GUID), primaryDomain, domains:[...], relationship, notes }
+   * subscription: { id, customerId, tenantId (our tenant record id), subscriptionId (Microsoft GUID), offerName, sku, quantity,
+   *                 status, billingCycle, term, startDate, renewalDate (ISO yyyy-mm-dd), autoRenew }
+   */
+  Desk.RELATIONSHIPS = ['CSP', 'CSP + GDAP', 'Advisor / DAP', 'Enterprise Agreement', 'Direct / no relationship'];
+  Desk.SUB_STATUSES = ['Active', 'Suspended', 'Expired', 'Deleted', 'Pending'];
+  Desk.BILLING_CYCLES = ['Monthly', 'Annual', 'Triennial', 'One-time'];
+  Desk.PLANS = Object.keys(Desk.SLA_PLANS);
+  function customerByDomain(db, domain) {
+    if (!domain) return null;
+    var t = (db.tenants || []).filter(function (x) { return [x.primaryDomain].concat(x.domains || []).some(function (d) { return d && d.toLowerCase() === domain; }); })[0];
+    return t ? by(db.customers, t.customerId) : null;
+  }
+  Desk.tenant = function (id) { return by(load().tenants, id); };
+  Desk.subscription = function (id) { return by(load().subscriptions, id); };
+  Desk.tenantsOf = function (customerId) { return load().tenants.filter(function (t) { return t.customerId === customerId; }); };
+  Desk.subscriptionsOf = function (customerId) { return load().subscriptions.filter(function (x) { return x.customerId === customerId; }); };
+  function upsert(list, rec, prefix) {
+    if (rec.id && by(list, rec.id)) { Object.assign(by(list, rec.id), rec); return by(list, rec.id); }
+    rec.id = uid(prefix); list.push(rec); return rec;
+  }
+  Desk.saveTenant = function (t) { var r = upsert(load().tenants, t, 'tn'); if (!r.domains) r.domains = []; save(); return r; };
+  Desk.removeTenant = function (id) {
+    var db = load(); db.tenants = db.tenants.filter(function (t) { return t.id !== id; });
+    db.subscriptions.forEach(function (x) { if (x.tenantId === id) x.tenantId = null; }); save();
+  };
+  Desk.saveSubscription = function (x) { var r = upsert(load().subscriptions, x, 'sb'); r.quantity = Number(r.quantity) || 0; save(); return r; };
+  Desk.removeSubscription = function (id) { var db = load(); db.subscriptions = db.subscriptions.filter(function (x) { return x.id !== id; }); save(); };
+  /** Customers with tickets or emails are deactivated instead of deleted, so history stays intact. Returns 'removed' | 'deactivated'. */
+  Desk.removeCustomer = function (id) {
+    var db = load(), c = Desk.customer(id); if (!c) return null;
+    var used = db.tickets.some(function (t) { return t.customerId === id; }) || db.emails.some(function (e) { return e.customerId === id; });
+    if (used) { c.active = false; db.contacts.forEach(function (k) { if (k.customerId === id) k.active = false; }); save(); return 'deactivated'; }
+    db.customers = db.customers.filter(function (x) { return x.id !== id; });
+    db.contacts = db.contacts.filter(function (x) { return x.customerId !== id; });
+    db.tenants = db.tenants.filter(function (x) { return x.customerId !== id; });
+    db.subscriptions = db.subscriptions.filter(function (x) { return x.customerId !== id; });
+    save(); return 'removed';
+  };
+
+  /**
+   * Bulk import (used by js/import.js after parsing and column mapping).
+   * kind: 'customers' | 'contacts' | 'tenants' | 'subscriptions';  records: plain objects with the schema's field keys.
+   * Existing records are updated (matched by natural key), new ones created. Returns { created, updated, skipped:[{row, reason}] }.
+   */
+  Desk.importRecords = function (kind, records, opts) {
+    var db = load(), res = { created: 0, updated: 0, skipped: [] }; opts = opts || {};
+    function norm(v) { return String(v == null ? '' : v).trim().toLowerCase(); }
+    function findCustomer(r) {
+      var n = norm(r.customerNumber), nm = norm(r.customerName || r.name), tid = norm(r.tenantId), dom = norm(r.primaryDomain || r.domain);
+      var c = null;
+      if (n) c = db.customers.filter(function (x) { return norm(x.number) === n; })[0];
+      if (!c && tid) { var t = db.tenants.filter(function (x) { return norm(x.tenantId) === tid; })[0]; if (t) c = by(db.customers, t.customerId); }
+      if (!c && dom) c = customerByDomain(db, dom);
+      if (!c && nm) c = db.customers.filter(function (x) { return norm(x.name) === nm; })[0];
+      return c || null;
+    }
+    function newCustomer(r) {
+      var max = 1000; db.customers.forEach(function (x) { var m = /(\d+)$/.exec(x.number || ''); if (m) max = Math.max(max, +m[1]); });
+      var c = { id: uid('cu'), number: r.customerNumber || 'K-' + (max + 1), name: r.customerName || r.name, plan: Desk.SLA_PLANS[r.plan] ? r.plan : 'Standard',
+        accountManagerId: null, country: r.country || '', notes: r.notes || '', active: true };
+      db.customers.push(c); res.created++; return c;
+    }
+    function tenantFor(c, r) {
+      var tid = norm(r.tenantId), dom = norm(r.primaryDomain || r.domain); if (!tid && !dom) return null;
+      var t = db.tenants.filter(function (x) { return (tid && norm(x.tenantId) === tid) || (!tid && dom && norm(x.primaryDomain) === dom); })[0];
+      if (!t) { t = { id: uid('tn'), customerId: c.id, name: r.tenantName || c.name, tenantId: r.tenantId || '', primaryDomain: r.primaryDomain || r.domain || '', domains: [], relationship: r.relationship || 'CSP', notes: '' }; db.tenants.push(t); }
+      else { if (r.tenantId) t.tenantId = r.tenantId; if (r.primaryDomain) t.primaryDomain = r.primaryDomain; if (r.relationship) t.relationship = r.relationship; if (r.tenantName) t.name = r.tenantName; }
+      if (r.domains) String(r.domains).split(/[;|,\s]+/).forEach(function (d) { d = d.trim(); if (d && norm(d) !== norm(t.primaryDomain) && t.domains.map(norm).indexOf(norm(d)) === -1) t.domains.push(d); });
+      return t;
+    }
+    function agentId(v) { var n = norm(v); if (!n) return undefined; var a = db.agents.filter(function (x) { return norm(x.email) === n || norm(x.name) === n; })[0]; return a ? a.id : undefined; }
+    function yes(v) { return /^(1|y|yes|true|x|ja|authorized|authorised)$/i.test(String(v == null ? '' : v).trim()); }
+    records.forEach(function (r, i) {
+      var row = i + 1, c;
+      if (kind === 'customers') {
+        if (!norm(r.name)) return res.skipped.push({ row: row, reason: 'Company name is missing' });
+        c = findCustomer(r);
+        if (!c) c = newCustomer(r); else { res.updated++; if (r.name) c.name = r.name; if (Desk.SLA_PLANS[r.plan]) c.plan = r.plan; if (r.country) c.country = r.country; if (r.notes) c.notes = r.notes; if (r.customerNumber) c.number = r.customerNumber; }
+        var am = agentId(r.accountManager); if (am) c.accountManagerId = am;
+        tenantFor(c, r);
+      } else if (kind === 'tenants') {
+        c = findCustomer(r);
+        if (!c && opts.createCustomers && norm(r.customerName)) c = newCustomer(r);
+        if (!c) return res.skipped.push({ row: row, reason: 'Customer not found (' + (r.customerNumber || r.customerName || 'no customer given') + ')' });
+        if (!norm(r.tenantId) && !norm(r.primaryDomain)) return res.skipped.push({ row: row, reason: 'Tenant ID or primary domain is required' });
+        var before = db.tenants.length; tenantFor(c, r); if (db.tenants.length > before) res.created++; else res.updated++;
+      } else if (kind === 'contacts') {
+        var mail = norm(r.email);
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mail)) return res.skipped.push({ row: row, reason: 'Email address is missing or invalid' });
+        if (!r.domain) r.domain = mail.split('@')[1];
+        c = findCustomer(r);
+        if (!c) return res.skipped.push({ row: row, reason: 'Customer not found (' + (r.customerNumber || r.customerName || r.domain) + ')' });
+        var k = db.contacts.filter(function (x) { return norm(x.email) === mail; })[0];
+        var name = r.name || [r.firstName, r.lastName].filter(Boolean).join(' ');
+        if (!k) { if (!norm(name)) return res.skipped.push({ row: row, reason: 'Name is missing' }); k = { id: uid('ct'), customerId: c.id, name: name, email: r.email.trim(), phone: '', role: '', authorized: false, active: true }; db.contacts.push(k); res.created++; }
+        else { res.updated++; if (name) k.name = name; k.customerId = c.id; }
+        if (r.phone) k.phone = r.phone; if (r.role) k.role = r.role; if (norm(r.authorized)) k.authorized = yes(r.authorized);
+      } else if (kind === 'subscriptions') {
+        if (!norm(r.offerName)) return res.skipped.push({ row: row, reason: 'Product / offer name is missing' });
+        c = findCustomer(r);
+        if (!c && opts.createCustomers && norm(r.customerName)) c = newCustomer(r);
+        if (!c) return res.skipped.push({ row: row, reason: 'Customer not found (' + (r.customerNumber || r.customerName || r.tenantId || r.domain || 'no customer given') + ')' });
+        var t = tenantFor(c, r) || db.tenants.filter(function (x) { return x.customerId === c.id; })[0] || null;
+        var sid = norm(r.subscriptionId);
+        var x = db.subscriptions.filter(function (q) { return sid ? norm(q.subscriptionId) === sid : (q.customerId === c.id && norm(q.offerName) === norm(r.offerName) && (!t || q.tenantId === t.id)); })[0];
+        if (!x) { x = { id: uid('sb'), customerId: c.id, tenantId: t ? t.id : null, subscriptionId: r.subscriptionId || '', offerName: r.offerName, sku: '', quantity: 0, status: 'Active', billingCycle: '', term: '', startDate: '', renewalDate: '', autoRenew: true }; db.subscriptions.push(x); res.created++; }
+        else res.updated++;
+        x.customerId = c.id; if (t) x.tenantId = t.id; x.offerName = r.offerName;
+        if (r.sku) x.sku = r.sku; if (norm(r.quantity)) x.quantity = parseInt(String(r.quantity).replace(/[^\d-]/g, ''), 10) || 0;
+        if (r.status) x.status = r.status.charAt(0).toUpperCase() + r.status.slice(1).toLowerCase();
+        if (r.billingCycle) x.billingCycle = r.billingCycle; if (r.term) x.term = r.term;
+        if (r.startDate) x.startDate = isoDate(r.startDate); if (r.renewalDate) x.renewalDate = isoDate(r.renewalDate);
+        if (norm(r.autoRenew)) x.autoRenew = yes(r.autoRenew);
+      }
+    });
+    save(); return res;
+  };
+  function isoDate(v) {
+    var s = String(v).trim(), m;
+    if ((m = /^(\d{4})-(\d{2})-(\d{2})/.exec(s))) return m[1] + '-' + m[2] + '-' + m[3];
+    if ((m = /^(\d{1,2})\.(\d{1,2})\.(\d{4})/.exec(s))) return m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2); // dd.mm.yyyy
+    if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(s))) return m[3] + '-' + ('0' + m[1]).slice(-2) + '-' + ('0' + m[2]).slice(-2); // mm/dd/yyyy
+    var d = new Date(s); return isNaN(d) ? s : d.toISOString().slice(0, 10);
+  }
 
   /* ---------- shared mode: sync through /api/state when the site is served with the API ----------
    * Opened from disk (file://) or from a plain static host, the mockup stays in "local" mode (one browser).
@@ -476,7 +610,8 @@
   save = function () { dirty = true; _save(); };
   notify = function () { if (!quiet) _notify(); };
   ['reset', 'createTicket', 'addMessage', 'updateTicket', 'markRead', 'saveContact', 'setAuthorized', 'removeContact', 'saveCustomer',
-    'receiveEmail', 'ingestInbound', 'markEmailRead', 'assignEmail', 'routeEmail', 'emailToTicket', 'linkEmail', 'replyEmail', 'closeEmail', 'reopenEmail'].forEach(function (name) {
+    'receiveEmail', 'ingestInbound', 'markEmailRead', 'assignEmail', 'routeEmail', 'emailToTicket', 'linkEmail', 'replyEmail', 'closeEmail', 'reopenEmail',
+    'saveTenant', 'removeTenant', 'saveSubscription', 'removeSubscription', 'removeCustomer', 'importRecords'].forEach(function (name) {
     impl[name] = Desk[name];
     Desk[name] = function () {
       var args = Array.prototype.slice.call(arguments), copy = JSON.parse(JSON.stringify(args));
@@ -608,6 +743,32 @@
     mk(10003, { cu: 'cu4', ct: 'ct8', sev: 'D', ago: 3 * DAY, type: 'Question / How-to', cat: 'licensing', product: 'Microsoft 365 licensing', reason: 'License recommendation / comparison', title: 'Difference between M365 E3 and E5 for our compliance needs', desc: 'We are evaluating whether E5 Compliance is needed for our retention requirements or if E3 plus add-ons is enough.', ag: 'ag5', status: 'Resolved', statusAfter: 2 * DAY, msgs: [[5 * HOUR, 'agent', 'ag5', 'Hello Dr. Okafor, I have put together a comparison for your scenario. In short: E3 + the Purview add-on covers your retention labels; E5 is only needed if you want automatic classification.'], [30 * HOUR, 'contact', 'ct8', 'That answers it, thank you.']] });
     mk(10002, { cu: 'cu2', ct: 'ct4', sev: 'C', ago: 6 * DAY, cat: 'power', product: 'Power Automate', reason: 'Flow failing / run errors', title: 'Approval flow for purchase orders fails with 429', desc: 'The PO approval flow fails intermittently with "429 Too Many Requests" on the Dataverse connector.', ag: 'ag3', team: 'Dynamics & Power Platform', status: 'Closed', statusAfter: 3 * DAY, msgs: [[4 * HOUR, 'agent', 'ag3', 'Hi Ingrid, the flow hits the service protection limits. I added a concurrency limit of 5 and a retry policy – please monitor for the next days.'], [2 * DAY, 'contact', 'ct4', 'No more failures since your change. You can close it.']] });
     mk(10001, { cu: 'cu3', ct: 'ct6', sev: 'B', ago: 8 * DAY, cat: 'onprem', product: 'SQL Server', reason: 'Performance / slow queries', title: 'ERP database extremely slow after index maintenance', desc: 'Since the weekend maintenance job the ERP queries take 10x longer. CPU on SQL01 is at 95%.', ag: 'ag4', team: 'On-Premises & Infrastructure', status: 'Closed', statusAfter: 6 * DAY, msgs: [[6 * HOUR, 'agent', 'ag4', 'Hello Helen, sorry for the late first reply. Statistics were not updated after the rebuild. I ran sp_updatestats and performance is back to normal.'], [7 * HOUR, 'contact', 'ct6', 'Confirmed, much better.']] });
+    var G = function (n) { return '0000' + n + 'a1b-7c2d-4e3f-9a10-5b6c7d8e9f0' + n; };
+    db.tenants = [
+      { id: 'tn1', customerId: 'cu1', name: 'Alpenblick Logistik', tenantId: G(1), primaryDomain: 'alpenblick.example', domains: ['alpenblick.onmicrosoft.example'], relationship: 'CSP + GDAP', notes: 'Production tenant' },
+      { id: 'tn2', customerId: 'cu1', name: 'Alpenblick Test', tenantId: G(2), primaryDomain: 'alpenblick-test.example', domains: [], relationship: 'CSP + GDAP', notes: 'Test and staging tenant' },
+      { id: 'tn3', customerId: 'cu2', name: 'Fjordline Retail', tenantId: G(3), primaryDomain: 'fjordline.example', domains: ['fjordline.onmicrosoft.example'], relationship: 'CSP + GDAP', notes: '' },
+      { id: 'tn4', customerId: 'cu3', name: 'Kestrel Engineering', tenantId: G(4), primaryDomain: 'kestrel-eng.example', domains: [], relationship: 'Advisor / DAP', notes: 'Hybrid, Entra Connect' },
+      { id: 'tn5', customerId: 'cu4', name: 'Marigold Health Clinics', tenantId: G(5), primaryDomain: 'marigoldhealth.example', domains: ['marigold-clinics.example'], relationship: 'CSP + GDAP', notes: '' }
+    ];
+    var iso = function (offsetDays) { return new Date(now + offsetDays * DAY).toISOString().slice(0, 10); };
+    db.subscriptions = [
+      ['cu1', 'tn1', 'Microsoft 365 E3', 'SPE_E3', 420, 'Active', 'Annual', 'P1Y', -210, 155],
+      ['cu1', 'tn1', 'Microsoft 365 Copilot', 'Microsoft_365_Copilot', 60, 'Active', 'Annual', 'P1Y', -90, 275],
+      ['cu1', 'tn1', 'Azure plan', 'DZH318Z0BPS6', 1, 'Active', 'Monthly', '', -700, 0],
+      ['cu1', 'tn2', 'Microsoft 365 Business Premium', 'SPB', 10, 'Active', 'Monthly', 'P1M', -400, 12],
+      ['cu2', 'tn3', 'Microsoft 365 E3', 'SPE_E3', 180, 'Active', 'Annual', 'P1Y', -330, 35],
+      ['cu2', 'tn3', 'Dynamics 365 Business Central Essentials', 'DYN365_BUSCENTRAL_ESSENTIAL', 45, 'Active', 'Annual', 'P1Y', -330, 35],
+      ['cu2', 'tn3', 'Power Automate Premium', 'POWERAUTOMATE_ATTENDED_RPA', 8, 'Suspended', 'Monthly', 'P1M', -500, -4],
+      ['cu3', 'tn4', 'Microsoft 365 Business Standard', 'O365_BUSINESS_PREMIUM', 75, 'Active', 'Annual', 'P1Y', -120, 245],
+      ['cu4', 'tn5', 'Microsoft 365 E5', 'SPE_E5', 260, 'Active', 'Annual', 'P1Y', -300, 65],
+      ['cu4', 'tn5', 'Microsoft Defender for Endpoint P2', 'WIN_DEF_ATP', 260, 'Active', 'Annual', 'P1Y', -300, 65],
+      ['cu4', 'tn5', 'Azure plan', 'DZH318Z0BPS6', 1, 'Active', 'Monthly', '', -640, 0]
+    ].map(function (x, i) {
+      return { id: 'sb' + (i + 1), customerId: x[0], tenantId: x[1], subscriptionId: G(i % 9 + 1).replace('0000', '5ub' + (i % 10)), offerName: x[2], sku: x[3], quantity: x[4], status: x[5],
+        billingCycle: x[6], term: x[7], startDate: iso(x[8]), renewalDate: x[9] ? iso(x[9]) : '', autoRenew: x[5] === 'Active' };
+    });
+    db.customers.forEach(function (c) { c.active = true; c.country = { cu1: 'Germany', cu2: 'Norway', cu3: 'United Kingdom', cu4: 'United Kingdom' }[c.id]; });
     // shared mailbox: oldest first, so the newest ends up on top
     [
       [3 * DAY, 'Newsletter Team', 'news@cloud-events-weekly.example', 'Your weekly cloud events digest', 'Top 10 sessions you should not miss this week. Unsubscribe at any time.'],

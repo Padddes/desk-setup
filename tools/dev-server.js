@@ -5,6 +5,7 @@
 //   node tools/dev-server.js [--persist <file.json>]
 // - Serves ./web when it contains index.html, otherwise the repo root.
 // - Serves /api/state through api/src/lib/state-logic.js with an in-memory store.
+// - Serves POST /api/mail/inbound through api/src/lib/mail-logic.js (key: MAIL_INBOUND_KEY, default "dev-key").
 // - PORT env var sets the port (default 8080).
 
 const fs = require('node:fs');

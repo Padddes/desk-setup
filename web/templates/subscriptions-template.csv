@@ -1,0 +1,2 @@
+Customer number,Customer name,Tenant ID,Customer domain,Subscription ID,Product / offer,SKU / product ID,Quantity,Status,Billing cycle,Term,Start date,Renewal / end date,Auto-renew
+K-1005,Contoso Bakery GmbH,11111111-2222-3333-4444-555555555555,contosobakery.example,aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,Microsoft 365 Business Premium,SPB,25,Active,Monthly,P1Y,2026-01-01,2026-12-31,yes

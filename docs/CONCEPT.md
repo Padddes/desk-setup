@@ -8,7 +8,7 @@
 | Source of truth for numbers | `js/store.js` (SLA plans, severities, statuses, business hours, pause rules, seed data) |
 | Audience | Business owner, service management, engineers building the production system |
 
-This document explains what the Northwind Service Desk is, how the clickable mockup demonstrates it, and how to turn it into a production product. Every number, status and rule in sections 5 to 9 and 11 is taken from `js/store.js`. Where this document proposes a rule that the mockup does not implement, the text says so explicitly.
+This document explains what the Northwind Service Desk is, how the clickable mockup demonstrates it, and how to turn it into a production product. Every number, status and rule in sections 5 to 10 and 12 is taken from `js/store.js`. Where this document proposes a rule that the mockup does not implement, the text says so explicitly.
 
 ---
 
@@ -39,11 +39,12 @@ The mockup is a static, browser-only prototype that proves the concept end to en
 - Public replies, internal notes, assignment, status and severity changes, and a full history per ticket.
 - The SLA engine: two clocks per ticket, business-hour calculation, pauses on "Waiting on customer", states ok / warning / breached / met / paused.
 - Authorization: only authorized contacts can create tickets in the portal; agents can change authorization.
+- A shared mailbox whose incoming emails are tracked as EM-numbers, matched to customers and routed to queues (section 10).
 - Seed data for four customers, ten contacts, five agents and eight tickets, and a "Reset demo data" button.
 
 ### 1.4 What the mockup deliberately does not do
 
-The mockup is not secure and not multi-user. The table lists the main gaps. Section 12 describes how each is closed in production.
+The mockup is not secure and not multi-user. The table lists the main gaps. Section 13 describes how each is closed in production.
 
 | Area | Mockup | Production |
 |---|---|---|
@@ -53,6 +54,7 @@ The mockup is not secure and not multi-user. The table lists the main gaps. Sect
 | Internal notes | The UI hides them; the data layer returns them | Filtered on the server; never sent to the portal |
 | Authorization checks | Enforced for portal ticket creation in `Desk.createTicket`; not for agent-side changes | Enforced server-side for every operation |
 | Notifications | Live sync between tabs only | Email with reply-by-email, Teams for severity A, optional SMS / phone bridge |
+| Email intake | Simulated in the agent GUI (`Desk.receiveEmail`) or posted to `POST /api/mail/inbound`; no real mailbox is read and no mail is sent | Microsoft Graph change notifications on the shared mailbox, or a Power Automate flow (section 10.9) |
 | Attachments | Not implemented | Blob Storage with malware scanning |
 | Holidays and time zones | Browser local time, no holidays | Service calendar per region, holiday calendars, contract time zone |
 | Audit trail | Free-text history per ticket | Append-only audit log for tickets, contacts, authorization and SLA changes |
@@ -132,6 +134,7 @@ Worker roles (Northwind staff):
 | Engineer | Second-line specialist for a Microsoft workload (in seed data: Azure & Cloud, Modern Workplace, Dynamics & Power Platform, On-Premises & Infrastructure, Security & Identity) | Tickets assigned to them and their team's queue |
 | Team lead | Queue and SLA owner for a team (seed: Sara Lindqvist, Service Desk) | All tickets of the team; escalation point |
 | Account manager | Owns the commercial relationship with one or more customers (`accountManagerId`) | All tickets of their customers; authorization decisions |
+| Sales | Sales executive; handles quote, pricing and renewal requests | Sales queue and the emails routed to it (section 10.6); no ticket ownership by default |
 | Administrator | Configuration owner | SLA policies, catalogue, teams, users, roles |
 
 Customer roles:
@@ -164,9 +167,20 @@ Notes:
 - Authorization changes are restricted to account managers, team leads and administrators because they change who can spend the customer's support entitlement (section 4.3).
 - Whether a read-only contact should see all company tickets or only the tickets they reported is open question Q12.
 
+Email permissions (section 10.4). These are proposed production rules. The mockup does not enforce them.
+
+| Role | Email queues visible | Pick up | Create ticket | Add to ticket | Route to Sales | Route to Account Management | Forward to team | Reply | Close without ticket |
+|---|---|---|---|---|---|---|---|---|---|
+| Service desk agent | All | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Engineer | Own queue and own items | Yes | Yes, on own work | Yes | No | No | Yes, back to Service Desk only | Yes, on own items | Yes, on own items |
+| Team lead | Team and Service Desk | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| Sales | Sales | Yes | No | No | No | No | Yes, back to Service Desk only | Yes, on own items | Yes, on own items |
+| Account manager | Account Management and emails of their customers | Yes | Yes, for their customers | Yes | Yes | No | Yes | Yes | Yes |
+| Administrator | All | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+
 ### 3.3 Enforcement
 
-- In production, every permission in the matrix is enforced on the server (section 12.5). The interface only hides what is not allowed.
+- In production, every permission in the matrix is enforced on the server (section 13.5). The interface only hides what is not allowed.
 - The mockup enforces only one rule in the data layer: `Desk.createTicket` refuses a contact-created ticket when the contact is not authorized or not active. Other rules are documented here for production.
 - Role membership is stored with the agent (`role`, `team`) in the mockup as free text. Production uses an explicit role-to-permission mapping that is audited when changed.
 
@@ -212,7 +226,7 @@ A person who is not authorized (for example Felix Braun or Chloe Tran) may call 
 4. **Exception for severity A**: if production is down and no authorized contact can be reached, the agent may open a severity A ticket on behalf of the customer. The ticket records the caller in the description ("reported by ... not authorized, verified by callback to the number on record for ...") and the agent calls back an authorized contact the same hour. The exception is logged and reviewed by the team lead the next business day.
 5. The agent never gives the caller access to ticket content or to the portal on their own account.
 
-In the mockup the caller's request is handled by the agent creating the ticket with `actor.type = 'agent'`, which the data layer allows for any contact id. Production must check that the contact belongs to the customer and must record "reported by" as a separate field (section 11, `Ticket.reportedBy`, proposed).
+In the mockup the caller's request is handled by the agent creating the ticket with `actor.type = 'agent'`, which the data layer allows for any contact id. Production must check that the contact belongs to the customer and must record "reported by" as a separate field (section 12, `Ticket.reportedBy`, proposed).
 
 ### 4.5 Audit trail for contacts
 
@@ -221,7 +235,7 @@ Every change to a customer or contact is written to the audit log with actor, ti
 - Contact created, edited, deactivated or removed.
 - `authorized` set to true or false, with the reason and the approving account manager.
 - Customer plan, account manager or tenant changed.
-- Contact removed: production uses soft delete. The mockup hard-deletes (`Desk.removeContact`), which leaves tickets with a dangling `contactId`. See section 9.4 and section 11 for consequences.
+- Contact removed: production uses soft delete. The mockup hard-deletes (`Desk.removeContact`), which leaves tickets with a dangling `contactId`. See section 9.4 and section 12 for consequences.
 
 ---
 
@@ -275,7 +289,7 @@ The mockup allows any user to change severity; production enforces the table abo
 
 ### 6.1 Plans and coverage
 
-Each customer has a plan: Premium, Standard or Basic (`customer.plan`). If a customer has no plan, the mockup silently uses Standard (`Desk.slaTargets`). Production must refuse to create tickets for customers without a plan (section 14, Q4).
+Each customer has a plan: Premium, Standard or Basic (`customer.plan`). If a customer has no plan, the mockup silently uses Standard (`Desk.slaTargets`). Production must refuse to create tickets for customers without a plan (section 15, Q4).
 
 | Plan | Severity A coverage | Severity B coverage | Severity C coverage | Severity D coverage |
 |---|---|---|---|---|
@@ -572,7 +586,7 @@ Production adds per-user read state so that two agents see the same ticket corre
 ### 9.3 Live notifications
 
 - **Mockup**: the `storage` event on the shared key `desk.db.v1` notifies all open windows of the same origin. `Desk.subscribe` lets each GUI re-render when data changes. The agent workspace shows a notification (toast) when the portal creates a ticket or posts a message.
-- **Production**: the API pushes events over a real-time channel (Azure Web PubSub or Azure SignalR Service, section 12). Events are per tenant and per user, and clients reconnect and fetch missed events by sequence number.
+- **Production**: the API pushes events over a real-time channel (Azure Web PubSub or Azure SignalR Service, section 13). Events are per tenant and per user, and clients reconnect and fetch missed events by sequence number.
 
 ### 9.4 History and audit events
 
@@ -589,7 +603,7 @@ Every ticket has a history of events. Each event has a timestamp, an actor type 
 | customer.reopened | Customer replied – ticket reopened |
 | microsoft_case.changed | Microsoft case no. changed |
 
-The audit log is wider than the ticket history. It also records contact and authorization changes (section 4.5), SLA plan edits and logins. Production audit records are append-only and retained as defined in section 12.5.
+The audit log is wider than the ticket history. It also records contact and authorization changes (section 4.5), SLA plan edits and logins. Production audit records are append-only and retained as defined in section 13.5.
 
 ### 9.5 What the customer never sees
 
@@ -599,7 +613,7 @@ The audit log is wider than the ticket history. It also records contact and auth
 - Agent email addresses and the team structure beyond the first name and role of the assigned engineer.
 - Contact notes and account notes.
 
-The mockup filters internal notes in the interface only. The data layer returns every message, including `internal: true`. Production must filter on the server, with separate response shapes for the portal (section 12.5).
+The mockup filters internal notes in the interface only. The data layer returns every message, including `internal: true`. Production must filter on the server, with separate response shapes for the portal (section 13.5).
 
 ### 9.6 Production channels
 
@@ -615,11 +629,170 @@ Notification content is minimal: ticket number, status and a link. Ticket text i
 
 ---
 
-## 10. Screens
+## 10. Shared mailbox and email routing
+
+### 10.1 Purpose
+
+Northwind receives customer mail at one shared address (`support@northwind-msp.example`, the constant `Desk.MAILBOX` in `store.js`). Before this section, mail was handled outside the tool, and nobody could see who had answered what. The shared mailbox feature makes every incoming email a tracked item with a number (`EM-1001`, `EM-1002`, ...), puts it in a queue for an agent, and lets the agent:
+
+- match the sender to a customer and contact,
+- turn the email into a ticket, or add it to a ticket that already exists,
+- route it to Sales or Account Management, or forward it to a technical team,
+- close it without a ticket when no work is needed.
+
+The mockup implements the tracking, matching, queues and routing in the browser data layer (`web/js/store.js`, section "shared mailbox: every incoming email is tracked and queued"). The server only receives raw emails: `POST /api/mail/inbound` appends them to the `inbound` list of the shared state document, and the browser moves them into the tracked list on its next load (`Desk.ingestInbound`). See docs/DEPLOY.md, "Connect a shared mailbox".
+
+### 10.2 Intake flow
+
+```mermaid
+flowchart TD
+    A[Email arrives in the shared mailbox] --> B[Tracked as EM-number<br/>status New, queue Service Desk]
+    B --> C{Sender address equals<br/>a contact address?}
+    C -- yes --> D[Customer and contact found<br/>authorized = contact flag]
+    C -- no --> E{Sender domain equals<br/>a customer tenant domain?}
+    E -- yes --> F[Customer found, person unknown<br/>authorized = unknown]
+    E -- no --> G[Unknown sender<br/>authorized = unknown]
+    D --> H{Ticket number CS-nnnnn in subject or body,<br/>ticket of the same customer, not Closed?}
+    H -- yes --> I[Appended to the ticket conversation<br/>status Linked; a ticket that was Waiting on customer<br/>or Resolved goes back to Open]
+    H -- no --> Q[Stays in queue Service Desk<br/>suggested queue from keywords]
+    F --> Q
+    G --> Q
+    Q --> R[An agent picks it up and chooses an action, see 10.4]
+```
+
+Rules, as implemented in `triage()` in `store.js`:
+
+| Step | Rule | Result |
+|---|---|---|
+| Sender matching | Exact match of the sender address with a contact's address (case-insensitive) | Customer and contact are set; `authorized` is the contact's flag |
+| Sender matching | No contact, but the sender domain equals a customer's `tenant` domain | Customer is set, `contactId` stays empty, `authorized = null` |
+| Sender matching | Neither | Unknown sender, `authorized = null` |
+| Ticket reference | Pattern `CS-` followed by four or more digits, found in subject or body. The mockup checks both; the first match is used | `mentionsTicketId` is set when the ticket exists |
+| Auto-link | A known contact (exact match), the ticket's customer equals the contact's customer, and the ticket is not Closed | Email is appended to the ticket conversation as a message, status `Linked`, the email history says "Automatically linked" |
+| Re-open | Auto-link to a ticket in `Waiting on customer` or `Resolved` | Ticket status becomes `Open` (the customer answered) |
+| Queue | Everything else | Queue `Service Desk`, `suggestedQueue` from the keyword table (10.6) |
+
+The mockup never creates a ticket automatically. Every ticket from an email is created by an agent (10.4).
+
+### 10.3 Email states
+
+The statuses are the values of `Desk.EMAIL_STATUSES` in `store.js`.
+
+| Status | Meaning | How an email gets there in the mockup |
+|---|---|---|
+| New | Tracked, nobody is working on it | Intake; unassigned by `assignEmail(id, null)`; routed by `routeEmail` (to Sales, Account Management or a team); reopened without an assignee |
+| In progress | An agent has picked it up | `assignEmail` to an agent; `routeEmail` to Account Management assigns the customer's account manager directly, which sets `In progress` |
+| Converted | Turned into a new ticket | `emailToTicket`; the email keeps `ticketId` |
+| Linked | Added to an existing ticket | `linkEmail`, or automatically at intake (10.2) |
+| Closed | Finished without a ticket: answered, spam, duplicate | `closeEmail` with a reason; `reopenEmail` returns it to `New` or `In progress` |
+
+Only `New` and `In progress` are open (`Desk.isEmailOpen`). Unread emails are marked with the `unread` flag, which is cleared when an agent opens the email.
+
+### 10.4 Actions an agent has
+
+| Action | Typical person | Mockup function | Effect |
+|---|---|---|---|
+| Pick up | Service desk agent, or the engineer of the queue | `Desk.assignEmail` | Email gets the assignee and status `In progress`; the queue does not change |
+| Create ticket | Service desk agent (first line) or the engineer who picked it up | `Desk.emailToTicket` | New ticket with `source = Email`; the email becomes `Converted` and keeps the ticket number. The ticket team is the queue if it is a technical team, otherwise Service Desk |
+| Add to existing ticket | Agent who finds the customer's open ticket | `Desk.linkEmail` | Email is appended to the conversation; status `Linked` |
+| Route to Sales | Service desk agent | `Desk.routeEmail(id, 'Sales')` | Queue Sales, status `New`, no assignee. Quote, pricing, renewal and purchase requests (10.6) |
+| Route to account manager | Service desk agent | `Desk.routeEmail(id, 'Account Management')` | Queue Account Management, assigned directly to the customer's account manager (`accountManagerId`), status `In progress` |
+| Forward to technical team | Service desk agent or team lead | `Desk.routeEmail(id, team)` | Queue becomes the team, status `New`, the history says "Forwarded from ... to ..." |
+| Reply | The agent who owns the email | `Desk.replyEmail` | Reply is recorded in the email history. Nothing is sent: the mockup has no outgoing mail (10.9) |
+| Close without ticket | Agent | `Desk.closeEmail` | Status `Closed` with a reason |
+
+### 10.5 Emails from unauthorized or unknown senders
+
+**Rule.** An email from a sender who is not an authorized contact (`authorized = false`) or from an unknown sender (`authorized = null`) never becomes a ticket automatically. Creating a ticket from it requires a manual check by the agent.
+
+**What the agent does.** Before creating a ticket, the agent verifies the request with an authorized contact of the customer: a call back to a number already on record, or a reply to the authorized contact. Only then is the ticket created. If the sender is a known person who is not authorized, the agent asks the account manager whether the person may open tickets (section 4.4). If the sender is unknown, the agent closes the email as spam or asks the sender to contact the customer's authorized contact. The verification is recorded in the email history (the close reason or a reply).
+
+**Mockup limits.** The mockup relies on the agent for this rule: `Desk.emailToTicket` does not check authorization, and the auto-link rule (10.2) also applies to contacts that are not authorized. In production, a read-only contact's email must be stored as an internal item or held for review, not posted as a public message (section 4.4 and section 13.5).
+
+### 10.6 Queues and routing keywords
+
+**Queues.** The queue names come from the seed data in `store.js` (`db.teams`, plus `Desk.BUSINESS_QUEUES`).
+
+| Queue | Type | Who works it (seed data) |
+|---|---|---|
+| Service Desk | First-line queue, default for every new email | Service desk agents; team lead Sara Lindqvist |
+| Azure & Cloud | Technical team | Engineers of the team (seed: Lena Hoffmann) |
+| Modern Workplace | Technical team | Engineers of the team (seed: Jonas Becker) |
+| Dynamics & Power Platform | Technical team | Engineers of the team (seed: Mira Yilmaz) |
+| On-Premises & Infrastructure | Technical team | Engineers of the team (seed: Tobias Krüger) |
+| Security & Identity | Technical team | Engineers of the team |
+| Sales | Business queue | Sales executives (seed: Nina Albrecht) |
+| Account Management | Business queue | Account manager of the customer (`accountManagerId`; seed agent David Roth) |
+
+**Suggested queue.** `Desk.suggestQueue(subject, body)` returns the first queue whose keywords match the subject and body, in the order below. It is a starting point for the agent and is stored as `suggestedQueue`. It does not route the email by itself.
+
+| Order | Queue | Keywords (case-insensitive, word match) |
+|---|---|---|
+| 1 | Account Management | contract, invoice, billing dispute, complaint, unhappy, escalate (any form), account manager, service review, terminate, cancel / cancellation |
+| 2 | Sales | quote, quotation, offer, pricing, price list, purchase, buy, order, additional licenses or licences, renewal, upgrade to, trial, Angebot |
+| 3 | Security & Identity | phishing (any form), mfa, entra, conditional access, defender, sentinel, compromised, breach, ransomware, password reset |
+| 4 | Azure & Cloud | azure, virtual machine, vm, subscription, expressroute, vpn gateway, aks, app service, storage account |
+| 5 | Dynamics & Power Platform | dynamics, business central, d365, power automate, power apps, power bi, dataverse |
+| 6 | Modern Workplace | teams, outlook, exchange, mailbox, sharepoint, onedrive, intune, office, copilot |
+| 7 | On-Premises & Infrastructure | windows server, domain controller, active directory, sql server, hyper-v, file server, print server, rds |
+
+No match: no suggestion, the email stays in Service Desk. The keyword list is a starting point. Production replaces it with a rules table that team leads maintain (10.9), and may add an AI classification that only suggests a queue.
+
+### 10.7 Email data model
+
+The tracked email, as built by `triage()` in `store.js`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | string | `EM-` and a number from `nextEmail` |
+| `receivedAt` | number (ms) | Time of receipt. The intake sets it from `receivedAt` in the raw email, or the time it was processed |
+| `mailbox` | string | Address that received the email (`to`, or `Desk.MAILBOX`) |
+| `from` | `{ name, address }` | Sender; the address is stored in lower case |
+| `subject`, `body` | string | Subject (`(no subject)` if empty) and plain text body |
+| `contactId`, `customerId` | string or null | Matched contact and customer (10.2) |
+| `authorized` | true, false or null | Contact's authorization flag, or null for an unknown sender |
+| `status` | string | One of the states in 10.3 |
+| `queue` | string | Current queue: a team name or `Sales` or `Account Management` |
+| `suggestedQueue` | string | Keyword suggestion (10.6), empty if none |
+| `assigneeId` | string or null | Agent who picked it up |
+| `ticketId` | string or null | Ticket created from or linked to the email |
+| `mentionsTicketId` | string or null | Ticket number found in subject or body, if it exists |
+| `unread` | boolean | Not yet opened by an agent |
+| `replies` | list of `{ at, agentId, body }` | Replies recorded with `replyEmail` |
+| `history` | list | Events written by `log()`: receipt, matching, pick-up, routing, conversion, closing |
+
+**Raw intake email** (the server contract; `state.inbound` in the shared state document, written by `POST /api/mail/inbound`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `from` | `{ name, address }` | Sender |
+| `subject`, `body` | string | Subject and plain text body (HTML is converted to text by the server) |
+| `to` | string or null | Mailbox that received the email |
+| `receivedAt` | number (ms) | Time of receipt |
+| `messageId` | string or null | Internet Message-ID, used to drop duplicates on the server while the email is in `inbound` or in `emails` |
+
+`store.js` does not yet copy `messageId` onto the tracked email, so the server can only drop duplicates against emails that are still in `inbound`.
+
+### 10.8 SLA for emails
+
+The mockup does not compute an SLA for emails. The ticket SLA (section 6) applies only once a ticket exists. The recommended rule for production is: the first-response clock for an email starts at `receivedAt`, using the business hours of the customer's plan (section 6.3), and stops at the first reply that the agent sends from the shared mailbox. Emails that are only routed do not stop the clock. An email converted to a ticket keeps the original receipt time as the start of the first-response clock. This is a design proposal and is not implemented.
+
+### 10.9 Production notes
+
+- **Intake.** Use Microsoft Graph change notifications on the shared mailbox, with the application permission `Mail.Read` restricted to that mailbox, or a Power Automate flow as an interim solution (docs/DEPLOY.md, "Connect a shared mailbox").
+- **De-duplication.** Key on the RFC 2822 Internet Message-ID (`internetMessageId`), stored with the email. The mockup keeps the field only in the raw intake.
+- **Attachments.** Store them in Blob Storage with malware scanning, not in the state document (section 13.1). The mockup does not handle attachments.
+- **Loops and auto-replies.** Detect automatic mail (headers such as `Auto-Submitted`, `Precedence: bulk` and `List-Id`, and mailer-daemon senders) and file it as Closed without a notification. This prevents mail loops between two mailboxes.
+- **Acknowledgement.** Send an automatic acknowledgement with the ticket number in the subject, for example `[CS-10010] Your request`, so that replies carry the number and can be linked by the rule in 10.2.
+- **Routing rules.** Keep the keyword table (10.6) as a rules table in the database, maintained by team leads, with an order and an owner for each rule. Changes are logged. Optionally, an AI classifier may suggest a queue; the suggestion is shown to the agent and never applied automatically (section 14, phase 4).
+- **Permissions.** Pick up, routing and ticket creation follow the matrix in section 3.2 and are enforced on the server.
+- **Outgoing replies.** The mockup only records a reply. Production sends it from the shared mailbox (Microsoft Graph `sendMail`, application permission `Mail.Send`, scoped to the mailbox), so that it appears in Sent Items.
+
+## 11. Screens
 
 Each screen lists the data it uses from `store.js`.
 
-### 10.1 Worker GUI (agent workspace)
+### 11.1 Worker GUI (agent workspace)
 
 | Screen | Purpose | Main content | Data used |
 |---|---|---|---|
@@ -628,12 +801,13 @@ Each screen lists the data it uses from `store.js`.
 | Ticket detail | Handle one ticket | Header: ID, severity (change control), status (change control), assignee, team, source, created time. SLA panel with both clocks, due times, pauses listed. Conversation: public replies and internal notes in one timeline with a clear visual difference. Reply box with a switch "public / internal". Side panel: case type, category, product, reason, environment, impact, Microsoft case number, customer contact, history | `Desk.ticket`, `Desk.addMessage`, `Desk.updateTicket`, `Desk.markRead`, `Desk.sla` |
 | New ticket on behalf | Open a ticket for a customer who called | Choose customer (search), choose contact (only contacts of that customer, with authorization shown), severity with SLA targets, classification cascade, title, description, source = Phone or Email, optional assignee | `Desk.createTicket` with `actor.type = 'agent'` |
 | Customers and contacts | Customer administration | Customer list with plan and account manager. Customer detail: plan, tenant, customer number, account manager, notes, open tickets. Contacts tab: list with role, authorized badge, active flag; buttons to add, edit, authorize, revoke, deactivate | `Desk.customer`, `Desk.contactsOf`, `Desk.saveContact`, `Desk.setAuthorized`, `Desk.removeContact` |
+| Mailbox | Work the shared mailbox | Queues: Service Desk, the technical teams, Sales and Account Management, with counts of new and unread emails. Email detail: sender with the matched customer and contact (and whether the contact is authorized), the email text, the suggested queue, the actions of section 10.4, history and replies. Unread count in the header | `Desk.emailsIn`, `Desk.email`, `Desk.receiveEmail`, `Desk.ingestInbound`, `Desk.assignEmail`, `Desk.routeEmail`, `Desk.emailToTicket`, `Desk.linkEmail`, `Desk.replyEmail`, `Desk.closeEmail`, `Desk.markEmailRead` |
 | SLA policies | View and maintain the plans | Matrix of plan by severity with response, resolution and coverage. Read-only for team leads; editable for administrators with a change reason. Business hours and warning threshold shown as configuration | `Desk.SLA_PLANS`, `Desk.BUSINESS`, `Desk.WARN_AT` |
 | Reports | Management view | Tickets by severity and product, SLA compliance per plan (met and breached share), mean time to first response, backlog by status, reopened tickets. Filter by customer, team and period. Production only | Derived from tickets and history |
 
 Global elements: search by ticket number, customer or title; the list of unread items in the header; a live indicator that shows the connection state.
 
-### 10.2 Customer portal
+### 11.2 Customer portal
 
 | Screen | Purpose | Main content |
 |---|---|---|
@@ -649,9 +823,9 @@ Customers see the status labels of section 7.1 with a sentence each, for example
 
 ---
 
-## 11. Data model
+## 12. Data model
 
-### 11.1 Entity tables
+### 12.1 Entity tables
 
 The tables list every field the data layer creates or reads. Types are the JavaScript value types in `store.js`; production types are given in the last column where they differ.
 
@@ -765,7 +939,7 @@ Proposed additions for production (not in the mockup): `reportedBy` (text, for n
 
 Reference data in `store.js` (not stored per ticket): `Desk.SEVERITIES` (code, label, description), `Desk.STATUSES`, `Desk.PAUSE_STATUSES` (only Waiting on customer), `Desk.CASE_TYPES`, `Desk.BUSINESS` (start 8, end 18, Monday to Friday), `Desk.WARN_AT` (0.75).
 
-### 11.2 Entity relationship diagram
+### 12.2 Entity relationship diagram
 
 ```mermaid
 erDiagram
@@ -780,6 +954,11 @@ erDiagram
     TICKET ||--o{ MESSAGE : "conversation"
     TICKET ||--o{ HISTORY_EVENT : "history"
     TICKET ||--o{ PAUSE : "resolution pauses"
+    CUSTOMER |o--o{ EMAIL : "sender matched to"
+    CONTACT |o--o{ EMAIL : "sender matched to"
+    TICKET |o--o{ EMAIL : "converted from or linked to"
+    AGENT |o--o{ EMAIL : "picked up by"
+    TEAM |o--o{ EMAIL : "queue"
 
     CUSTOMER {
         string id PK
@@ -861,15 +1040,35 @@ erDiagram
         int resolution
         string cov
     }
+
+    EMAIL {
+        string id PK
+        number receivedAt
+        string fromAddress
+        string fromName
+        string mailbox
+        string subject
+        string body
+        string customerId FK
+        string contactId FK
+        boolean authorized
+        string status
+        string queue FK
+        string suggestedQueue
+        string assigneeId FK
+        string ticketId FK
+        string mentionsTicketId FK
+        boolean unread
+    }
 ```
 
 Notes on the diagram: `MESSAGE.authorId` refers to an Agent or a Contact depending on `authorType`; production uses two nullable foreign keys or a discriminator table. `TEAM` is a list in the mockup, shown here as a table for production. Relationships to `SLA_PLAN` are through the customer's plan name and the ticket's severity.
 
 ---
 
-## 12. From mockup to production
+## 13. From mockup to production
 
-### 12.1 Target architecture
+### 13.1 Target architecture
 
 The company is a Microsoft shop, so the target stack is Microsoft Azure and Entra ID. The architecture separates the two user interfaces, one API, one database and the Azure services used for identity, real-time, email and files.
 
@@ -939,7 +1138,7 @@ flowchart LR
     JOBS --> MSAPI
 ```
 
-### 12.2 Stack choices and justification
+### 13.2 Stack choices and justification
 
 | Layer | Choice | Why |
 |---|---|---|
@@ -956,9 +1155,9 @@ flowchart LR
 | Secrets | Azure Key Vault and managed identities | No secrets in configuration files |
 | Observability | Application Insights and Log Analytics | Traces across API, jobs and frontends; SLA metrics as custom metrics |
 
-Alternative worth evaluating: **Dynamics 365 Customer Service with a Power Pages portal** (section 12.3).
+Alternative worth evaluating: **Dynamics 365 Customer Service with a Power Pages portal** (section 13.3).
 
-### 12.3 Alternative: Dynamics 365 Customer Service and Power Pages
+### 13.3 Alternative: Dynamics 365 Customer Service and Power Pages
 
 Choose this path instead of a custom build when:
 
@@ -979,7 +1178,7 @@ Trade-offs to weigh:
 
 Recommendation for the business owner: if Northwind already uses Dynamics 365 for other business processes, evaluate that path first (two to three weeks of proof of concept against section 5 to 9). If not, the custom build is the cleaner fit for the concept and the mockup.
 
-### 12.4 REST API sketch
+### 13.4 REST API sketch
 
 All endpoints are under `/v1`. Authentication is a bearer token (Entra ID for workers, Entra External ID for contacts). The server derives the customer scope from the token; a customer id in a request is never trusted for scope.
 
@@ -989,7 +1188,7 @@ All endpoints are under `/v1`. Authentication is a bearer token (Entra ID for wo
 | GET | /v1/catalog | Any | Categories, products and reasons (catalogue) |
 | GET | /v1/sla-plans | Any | Plans and targets; contacts see only their own plan |
 | GET | /v1/tickets | Contact: company. Worker: queue filters | List tickets with filters: status, severity, assignee, queue, customer |
-| POST | /v1/tickets | Contact: authorized only. Worker: on behalf | Create a ticket; the server checks authorization (section 12.5) |
+| POST | /v1/tickets | Contact: authorized only. Worker: on behalf | Create a ticket; the server checks authorization (section 13.5) |
 | GET | /v1/tickets/{id} | Contact: company. Worker: scope | Ticket detail; `messages` filtered by scope (internal only for workers) |
 | PATCH | /v1/tickets/{id} | Worker | Change status, severity, assignee, team, classification, Microsoft case number, title; each change writes an audit event |
 | POST | /v1/tickets/{id}/messages | Contact: authorized, public only. Worker: public or internal | Add a message; `internal` is ignored for contacts |
@@ -1011,7 +1210,7 @@ All endpoints are under `/v1`. Authentication is a bearer token (Entra ID for wo
 
 Errors use standard HTTP codes. A refused ticket creation returns 403 with the reason "contact not authorized", the same text as the mockup's error.
 
-### 12.5 Security requirements
+### 13.5 Security requirements
 
 | Requirement | Detail |
 |---|---|
@@ -1030,7 +1229,7 @@ Errors use standard HTTP codes. A refused ticket creation returns 403 with the r
 | Secrets and keys | Key Vault for all secrets; managed identities for service-to-service access; no keys in source control |
 | Monitoring and incidents | Alerts for failed authorization checks, unusual volumes of contact creations and failing jobs; a runbook for account takeover of a customer contact |
 
-### 12.6 Non-functional requirements
+### 13.6 Non-functional requirements
 
 These are proposals for the business owner to confirm. The numbers are assumptions until the contract and expected volumes are known.
 
@@ -1050,7 +1249,7 @@ These are proposals for the business owner to confirm. The numbers are assumptio
 
 ---
 
-## 13. Implementation roadmap
+## 14. Implementation roadmap
 
 Each phase has deliverables and acceptance criteria. Acceptance criteria use the rules in `store.js` as the reference, so they can be tested directly.
 
@@ -1059,7 +1258,7 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Deliverable | Acceptance criteria |
 |---|---|
 | Entra ID sign-in for workers and Entra External ID sign-in for contacts | A worker sees only the tools for their role; a contact sees only their company's tickets; a contact not linked to a customer cannot sign in to the portal |
-| Data model and migrations for section 11 | Schema matches section 11; seed data loads from a script that mirrors `js/store.js` seed |
+| Data model and migrations for section 12 | Schema matches section 12; seed data loads from a script that mirrors `js/store.js` seed |
 | Ticket creation in the portal, with authorization check on the server | An authorized contact creates a ticket with severity and the company's SLA shown. A non-authorized contact receives 403 and the message "Only authorized contacts can create tickets." The check is covered by an automated test |
 | Ticket creation on behalf (agents) | Agent creates a ticket for a contact of the customer; the contact must belong to the customer; source Phone or Email is recorded |
 | Public replies and internal notes | An internal note never appears in any portal response (tested with an authorized contact's token). The first public agent reply sets the first response time |
@@ -1079,6 +1278,9 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Teams notification for severity A | Creation and breach of a severity A ticket post to the configured Teams channel |
 | Auto-close and follow-up rules (section 7.4) | A ticket in Resolved for five business days is closed; a reply on a closed ticket creates a linked follow-up ticket |
 | Severity change rules (section 5.4) | A severity change without the required agreement is refused; the SLA segment rule from section 6.9 is applied and tested |
+| Shared mailbox intake through Microsoft Graph change notifications (section 10.9) | A new email in the shared mailbox appears as an email item in the queue (proposed target: within one minute); the same Internet Message-ID is stored once; a notification with a wrong client state is rejected |
+| Email matching and routing (sections 10.2 and 10.6) | A sender who matches a contact is linked to the customer; an email with a ticket number from a known contact of that customer is appended to the ticket and reopens a ticket that was Waiting on customer or Resolved; an unknown sender never becomes a ticket automatically |
+| Email first-response clock (section 10.8) | The clock for an email starts at receipt and stops at the first reply sent from the shared mailbox; business hours follow the customer's plan |
 
 ### Phase 3: Integrations
 
@@ -1089,12 +1291,13 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Teams integration beyond notifications (ticket from a Teams message to an agent) | An agent can open a ticket from a Teams message in a shared channel; the message is linked to the ticket |
 | Directory sync (Entra groups to team membership) | A user added to the Entra group of a team appears in that team within one hour |
 | Dynamics 365 or ERP link (optional) | Customer number is matched to the ERP account; invoices are visible to the account manager only |
+| Outgoing replies from the shared mailbox (section 10.9) | A reply is sent through Microsoft Graph from the shared mailbox, appears in Sent Items, carries the ticket number in its subject, and is recorded in the email history |
 
 ### Phase 4: Reporting, knowledge base, CSAT and AI assist
 
 | Deliverable | Acceptance criteria |
 |---|---|
-| Reports (section 10.1) | SLA compliance per plan and severity matches the SLA engine for a sample period; reports can be exported |
+| Reports (section 11.1) | SLA compliance per plan and severity matches the SLA engine for a sample period; reports can be exported |
 | Knowledge base linked to catalogue reasons | Each reason has at least one linked article; an agent can attach an article to a public reply; articles are scoped to the customer or public |
 | Customer satisfaction (CSAT) survey after resolution | A survey is sent once after Resolved; results appear per engineer and product; no survey is sent for severity A during an open incident |
 | AI assist for agents (summaries, suggested reply, classification suggestion) | Suggestions are shown to the agent and never sent automatically; personal data of other customers is never included in a prompt; the agent can measure acceptance rate |
@@ -1102,7 +1305,7 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 
 ---
 
-## 14. Open questions for the business owner
+## 15. Open questions for the business owner
 
 | # | Question | Why it matters | Assumption in this document |
 |---|---|---|---|
@@ -1121,12 +1324,12 @@ Each phase has deliverables and acceptance criteria. Acceptance criteria use the
 | Q13 | Microsoft partner support contract. Which contract type (Unified, Premier, partner-led) covers escalations to Microsoft, and what severity mapping does it use? | Escalation workflow and cost of Microsoft cases | Unknown; workflow written generically |
 | Q14 | Billing and time tracking. Is time recorded per ticket and billed per hour, per plan or per block? | Reporting, invoicing and the Billing / Licensing case type | Not in the mockup; phase 4 |
 | Q15 | Existing tools to migrate from. Which ticket system, mailboxes and spreadsheets hold current tickets and contacts? | Data migration and history | Not migrated; new tickets only |
-| Q16 | Build or buy. Is the custom build (section 12.2) preferred over Dynamics 365 Customer Service with Power Pages (section 12.3)? | Budget, timeline and team | Custom build as the reference architecture |
+| Q16 | Build or buy. Is the custom build (section 13.2) preferred over Dynamics 365 Customer Service with Power Pages (section 13.3)? | Budget, timeline and team | Custom build as the reference architecture |
 | Q17 | Customer self-registration. Can customers register their own contacts, or does an account manager always create them? | Authorization and security | Account manager creates contacts |
 
 ---
 
-## 15. Glossary
+## 16. Glossary
 
 | Term | Meaning in this document |
 |---|---|
