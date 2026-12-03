@@ -5,7 +5,7 @@
  */
 (function () {
   'use strict';
-  var KEY = 'desk.db.v1';
+  var KEY = 'desk.db.v2';
   var MIN = 60000, HOUR = 60 * MIN, DAY = 24 * HOUR;
   var Desk = (window.Desk = window.Desk || {});
 
@@ -59,7 +59,15 @@
     if (cache) return cache;
     try { cache = JSON.parse(store.get(KEY)); } catch (e) { cache = null; }
     if (!cache || !cache.tickets) { cache = seed(); store.set(KEY, JSON.stringify(cache)); }
-    return cache;
+    return normalize(cache);
+  }
+  /* States written by an older version (or by the server intake) may lack newer fields. */
+  function normalize(db) {
+    if (!db.emails) db.emails = [];
+    if (!db.nextEmail) db.nextEmail = 1001;
+    if (!db.inbound) db.inbound = [];
+    ['Sales', 'Account Management'].forEach(function (q) { if (db.teams.indexOf(q) === -1) db.teams.push(q); });
+    return db;
   }
   function save() {
     var json = JSON.stringify(cache);
@@ -84,7 +92,7 @@
     if (!m || typeof m !== 'object') return;
     if (m.desk === 'state' && typeof m.json === 'string') {
       if (m.json === mem[KEY]) return;
-      try { var next = JSON.parse(m.json); if (!next || !next.tickets) return; cache = next; } catch (err) { return; }
+      try { var next = JSON.parse(m.json); if (!next || !next.tickets) return; cache = normalize(next); } catch (err) { return; }
       store.set(KEY, m.json); notify();
     } else if (m.desk === 'session' && m.side) {
       if (m.id) store.set('desk.session.' + m.side, m.id); else store.del('desk.session.' + m.side);
@@ -314,6 +322,131 @@
     if (t[k]) { t[k] = 0; save(); }
   };
 
+  /* ---------- shared mailbox: every incoming email is tracked and queued ----------
+   * email: { id:'EM-1001', receivedAt, mailbox, from:{name,address}, subject, body,
+   *          contactId, customerId, authorized (true|false|null = unknown sender),
+   *          status: New | In progress | Converted | Linked | Closed, queue (a team name), suggestedQueue,
+   *          assigneeId, ticketId, mentionsTicketId, unread, replies:[{at,agentId,body}], history:[...] }
+   * In production the mail arrives through Microsoft Graph / Power Automate (docs/DEPLOY.md); here it is
+   * simulated in the agent GUI or posted to /api/mail/inbound.
+   */
+  Desk.MAILBOX = 'support@northwind-msp.example';
+  Desk.EMAIL_STATUSES = ['New', 'In progress', 'Converted', 'Linked', 'Closed'];
+  Desk.BUSINESS_QUEUES = ['Sales', 'Account Management']; // non-technical queues an email can be routed to
+  var ROUTING_HINTS = [
+    ['Account Management', /\b(contract|invoice|billing dispute|complaint|unhappy|escalat\w*|account manager|service review|terminate|cancel(l)?ation)\b/i],
+    ['Sales', /\b(quote|quotation|offer|pricing|price list|purchase|buy|order|additional licen[cs]es|renewal|upgrade to|trial|angebot)\b/i],
+    ['Security & Identity', /\b(phish\w*|mfa|entra|conditional access|defender|sentinel|compromised|breach|ransomware|password reset)\b/i],
+    ['Azure & Cloud', /\b(azure|virtual machine|vm|subscription|expressroute|vpn gateway|aks|app service|storage account)\b/i],
+    ['Dynamics & Power Platform', /\b(dynamics|business central|d365|power automate|power apps|power bi|dataverse)\b/i],
+    ['Modern Workplace', /\b(teams|outlook|exchange|mailbox|sharepoint|onedrive|intune|office|copilot)\b/i],
+    ['On-Premises & Infrastructure', /\b(windows server|domain controller|active directory|sql server|hyper-v|file server|print server|rds)\b/i]
+  ];
+  /** Team/queue suggested from the subject and body, or '' when nothing matches. */
+  Desk.suggestQueue = function (subject, body) {
+    var text = (subject || '') + '\n' + (body || '');
+    for (var i = 0; i < ROUTING_HINTS.length; i++) if (ROUTING_HINTS[i][1].test(text)) return ROUTING_HINTS[i][0];
+    return '';
+  };
+  Desk.email = function (id) { return by(load().emails, id); };
+  Desk.emailsIn = function (queue) { return load().emails.filter(function (e) { return e.queue === queue; }); };
+  Desk.isEmailOpen = function (e) { return e.status === 'New' || e.status === 'In progress'; };
+
+  function triage(db, raw, at) {
+    var addr = String((raw.from && raw.from.address) || '').trim().toLowerCase(), domain = addr.split('@')[1] || '';
+    var contact = db.contacts.filter(function (c) { return c.email.toLowerCase() === addr; })[0] || null;
+    var cust = contact ? by(db.customers, contact.customerId) : db.customers.filter(function (c) { return c.tenant && c.tenant.toLowerCase() === domain; })[0] || null;
+    var e = {
+      id: 'EM-' + (db.nextEmail++), receivedAt: at, mailbox: raw.to || Desk.MAILBOX,
+      from: { name: (raw.from && raw.from.name) || addr, address: addr }, subject: raw.subject || '(no subject)', body: raw.body || '',
+      contactId: contact ? contact.id : null, customerId: cust ? cust.id : null, authorized: contact ? !!contact.authorized : null,
+      status: 'New', queue: 'Service Desk', suggestedQueue: Desk.suggestQueue(raw.subject, raw.body),
+      assigneeId: null, ticketId: null, mentionsTicketId: null, unread: true, replies: [], history: []
+    };
+    log(e, 'system', null, 'Email received in ' + e.mailbox + (contact ? ' – sender matched to ' + contact.name + (contact.authorized ? ' (authorized contact)' : ' (not authorized)')
+      : cust ? ' – sender domain matched to ' + cust.name + ', person unknown' : ' – unknown sender'), at);
+    var ref = /\bCS-\d{4,}\b/i.exec(e.subject + ' ' + e.body), t = ref ? by(db.tickets, ref[0].toUpperCase()) : null;
+    if (t) {
+      e.mentionsTicketId = t.id;
+      // A reply from a known contact of the ticket's customer is threaded into the ticket automatically.
+      if (contact && t.customerId === contact.customerId && t.status !== 'Closed') attach(e, t, at, true);
+    }
+    db.emails.unshift(e);
+    return e;
+  }
+  function attach(e, t, at, auto) {
+    var m = { id: uid('m'), at: at, authorType: e.contactId ? 'contact' : 'agent', authorId: e.contactId || null, body: e.body, internal: !e.contactId, via: 'email' };
+    if (!e.contactId) m.body = 'Email from ' + e.from.name + ' <' + e.from.address + '>\nSubject: ' + e.subject + '\n\n' + e.body;
+    t.messages.push(m); t.updatedAt = at; t.unreadAgent = (t.unreadAgent || 0) + 1;
+    if (e.contactId && (t.status === 'Waiting on customer' || t.status === 'Resolved')) {
+      setStatus(t, 'Open', at); log(t, 'system', null, 'Customer replied by email – status set to Open', at);
+    }
+    log(t, 'system', null, 'Email ' + e.id + ' added to the conversation', at);
+    e.status = 'Linked'; e.ticketId = t.id; e.queue = t.team || e.queue;
+    log(e, 'system', null, (auto ? 'Automatically linked' : 'Linked') + ' to ticket ' + t.id, at);
+  }
+  /** Simulates / records an incoming email. raw: { from:{name,address}, subject, body, to? } */
+  Desk.receiveEmail = function (raw) { var e = triage(load(), raw, Date.now()); save(); return e; };
+  /** Moves emails delivered by the server (/api/mail/inbound) from the raw intake list into the tracked queue. */
+  Desk.ingestInbound = function () {
+    var db = load(); if (!db.inbound || !db.inbound.length) return;
+    db.inbound.forEach(function (raw) { triage(db, raw, raw.receivedAt || Date.now()); });
+    db.inbound = []; save();
+  };
+  Desk.markEmailRead = function (id) { var e = Desk.email(id); if (e && e.unread) { e.unread = false; save(); } };
+  /** Pick up (assign) an email. agentId null puts it back into the queue. */
+  Desk.assignEmail = function (id, agentId, actor) {
+    var e = Desk.email(id), now = Date.now(); if (!e || e.assigneeId === agentId) return e;
+    e.assigneeId = agentId || null;
+    if (Desk.isEmailOpen(e)) e.status = agentId ? 'In progress' : 'New';
+    log(e, actor.type, actor.id, agentId ? 'Picked up by ' + Desk.authorName('agent', agentId) : 'Returned to queue ' + e.queue, now);
+    save(); return e;
+  };
+  /** Route to Sales / Account Management or forward to a technical team. Account Management goes straight to the customer's account manager. */
+  Desk.routeEmail = function (id, queue, note, actor) {
+    var e = Desk.email(id), now = Date.now(); if (!e || !queue) return e;
+    var from = e.queue, cust = e.customerId ? Desk.customer(e.customerId) : null;
+    e.queue = queue; e.assigneeId = null; e.unread = true;
+    if (!Desk.isEmailOpen(e)) e.status = 'New'; else e.status = 'New';
+    log(e, actor.type, actor.id, (Desk.BUSINESS_QUEUES.indexOf(queue) !== -1 ? 'Routed' : 'Forwarded') + ' from ' + from + ' to ' + queue + (note ? ' – ' + note : ''), now);
+    if (queue === 'Account Management' && cust && cust.accountManagerId) {
+      e.assigneeId = cust.accountManagerId; e.status = 'In progress';
+      log(e, 'system', null, 'Assigned to account manager ' + Desk.authorName('agent', cust.accountManagerId), now);
+    }
+    save(); return e;
+  };
+  /** Create a ticket from an email. data as for createTicket (contactId required). */
+  Desk.emailToTicket = function (id, data, actor) {
+    var e = Desk.email(id); if (!e) return null;
+    data.source = 'Email'; if (!data.team) data.team = Desk.BUSINESS_QUEUES.indexOf(e.queue) === -1 ? e.queue : 'Service Desk';
+    var t = impl.createTicket ? impl.createTicket(data, actor) : Desk.createTicket(data, actor);
+    e.status = 'Converted'; e.ticketId = t.id; e.unread = false;
+    log(e, actor.type, actor.id, 'Converted to ticket ' + t.id, Date.now());
+    log(t, 'system', null, 'Created from email ' + e.id + ' (' + e.from.address + ')', Date.now());
+    save(); return t;
+  };
+  /** Add the email to an existing ticket's conversation. */
+  Desk.linkEmail = function (id, ticketId, actor) {
+    var e = Desk.email(id), t = Desk.ticket(ticketId); if (!e || !t) return null;
+    attach(e, t, Date.now(), false); e.unread = false; save(); return t;
+  };
+  /** Record a reply sent from the shared mailbox (mock: nothing is actually sent). */
+  Desk.replyEmail = function (id, body, actor) {
+    var e = Desk.email(id), now = Date.now(); if (!e) return null;
+    e.replies.push({ at: now, agentId: actor.id, body: body });
+    log(e, actor.type, actor.id, 'Reply sent from ' + e.mailbox + ' to ' + e.from.address, now);
+    save(); return e;
+  };
+  /** Close without a ticket (answered, spam, duplicate ...) or reopen. */
+  Desk.closeEmail = function (id, reason, actor) {
+    var e = Desk.email(id); if (!e) return null;
+    e.status = 'Closed'; e.unread = false; log(e, actor.type, actor.id, 'Closed' + (reason ? ' – ' + reason : ''), Date.now()); save(); return e;
+  };
+  Desk.reopenEmail = function (id, actor) {
+    var e = Desk.email(id); if (!e) return null;
+    e.status = e.assigneeId ? 'In progress' : 'New'; log(e, actor.type, actor.id, 'Reopened', Date.now()); save(); return e;
+  };
+
   /* ---------- customer / contact administration (agent GUI) ---------- */
   Desk.saveContact = function (c) {
     var db = load();
@@ -342,7 +475,8 @@
   var _save = save, _notify = notify;
   save = function () { dirty = true; _save(); };
   notify = function () { if (!quiet) _notify(); };
-  ['reset', 'createTicket', 'addMessage', 'updateTicket', 'markRead', 'saveContact', 'setAuthorized', 'removeContact', 'saveCustomer'].forEach(function (name) {
+  ['reset', 'createTicket', 'addMessage', 'updateTicket', 'markRead', 'saveContact', 'setAuthorized', 'removeContact', 'saveCustomer',
+    'receiveEmail', 'ingestInbound', 'markEmailRead', 'assignEmail', 'routeEmail', 'emailToTicket', 'linkEmail', 'replyEmail', 'closeEmail', 'reopenEmail'].forEach(function (name) {
     impl[name] = Desk[name];
     Desk[name] = function () {
       var args = Array.prototype.slice.call(arguments), copy = JSON.parse(JSON.stringify(args));
@@ -363,7 +497,7 @@
       });
   }
   function adopt(state, etag) {
-    cache = state; remote.etag = etag;
+    cache = normalize(state); remote.etag = etag;
     var json = JSON.stringify(cache);
     store.set(KEY, json); post({ desk: 'state', json: json });
   }
@@ -388,7 +522,7 @@
     if (remote.busy || pending.length || document.hidden) return;
     call('GET', API + '?v=' + encodeURIComponent(remote.etag || '')).then(function (res) {
       if (res.status !== 200 || remote.busy || pending.length) return;
-      if (res.json.state) { adopt(res.json.state, res.json.etag); _notify(); }
+      if (res.json.state) { adopt(res.json.state, res.json.etag); _notify(); if (cache.inbound.length) Desk.ingestInbound(); }
     }).catch(function () { /* offline – keep showing the last known state */ });
   }
   function connect() {
@@ -396,7 +530,7 @@
     call('GET', API).then(function (res) {
       if (res.status !== 200 || !res.json || !('etag' in res.json)) return; // no API here: stay local
       remote.on = true;
-      if (res.json.state) adopt(res.json.state, res.json.etag);
+      if (res.json.state) { adopt(res.json.state, res.json.etag); if (cache.inbound.length) setTimeout(Desk.ingestInbound, 0); }
       else { load(); pending.push({ name: 'reset', args: [] }); flush(); } // first visitor publishes the demo data
       _notify();
       remote.timer = setInterval(poll, POLL_MS);
@@ -410,18 +544,20 @@
   function seed() {
     var now = Date.now();
     var db = {
-      nextNumber: 10009,
+      nextNumber: 10009, nextEmail: 1001, emails: [], inbound: [],
       agents: [
         { id: 'ag1', name: 'Lena Hoffmann', email: 'lena.hoffmann@northwind-msp.example', team: 'Azure & Cloud', role: 'Senior Engineer' },
         { id: 'ag2', name: 'Jonas Becker', email: 'jonas.becker@northwind-msp.example', team: 'Modern Workplace', role: 'Engineer' },
         { id: 'ag3', name: 'Mira Yilmaz', email: 'mira.yilmaz@northwind-msp.example', team: 'Dynamics & Power Platform', role: 'Consultant' },
         { id: 'ag4', name: 'Tobias Krüger', email: 'tobias.krueger@northwind-msp.example', team: 'On-Premises & Infrastructure', role: 'Engineer' },
-        { id: 'ag5', name: 'Sara Lindqvist', email: 'sara.lindqvist@northwind-msp.example', team: 'Service Desk', role: 'Team Lead' }
+        { id: 'ag5', name: 'Sara Lindqvist', email: 'sara.lindqvist@northwind-msp.example', team: 'Service Desk', role: 'Team Lead' },
+        { id: 'ag6', name: 'Nina Albrecht', email: 'nina.albrecht@northwind-msp.example', team: 'Sales', role: 'Sales Executive' },
+        { id: 'ag7', name: 'David Roth', email: 'david.roth@northwind-msp.example', team: 'Account Management', role: 'Account Manager' }
       ],
-      teams: ['Service Desk', 'Azure & Cloud', 'Modern Workplace', 'Dynamics & Power Platform', 'On-Premises & Infrastructure', 'Security & Identity'],
+      teams: ['Service Desk', 'Azure & Cloud', 'Modern Workplace', 'Dynamics & Power Platform', 'On-Premises & Infrastructure', 'Security & Identity', 'Sales', 'Account Management'],
       customers: [
-        { id: 'cu1', name: 'Alpenblick Logistik GmbH', plan: 'Premium', tenant: 'alpenblick.example', number: 'K-1001', accountManagerId: 'ag5', notes: '24x7 contract. SAP integration on Azure.' },
-        { id: 'cu2', name: 'Fjordline Retail AS', plan: 'Standard', tenant: 'fjordline.example', number: 'K-1002', accountManagerId: 'ag2', notes: 'Dynamics 365 Business Central + M365 E3.' },
+        { id: 'cu1', name: 'Alpenblick Logistik GmbH', plan: 'Premium', tenant: 'alpenblick.example', number: 'K-1001', accountManagerId: 'ag7', notes: '24x7 contract. SAP integration on Azure.' },
+        { id: 'cu2', name: 'Fjordline Retail AS', plan: 'Standard', tenant: 'fjordline.example', number: 'K-1002', accountManagerId: 'ag7', notes: 'Dynamics 365 Business Central + M365 E3.' },
         { id: 'cu3', name: 'Kestrel Engineering Ltd', plan: 'Basic', tenant: 'kestrel-eng.example', number: 'K-1003', accountManagerId: 'ag4', notes: 'Mostly on-prem. Migration to Azure planned.' },
         { id: 'cu4', name: 'Marigold Health Clinics', plan: 'Premium', tenant: 'marigoldhealth.example', number: 'K-1004', accountManagerId: 'ag1', notes: 'Regulated environment – change approval required.' }
       ],
@@ -472,6 +608,17 @@
     mk(10003, { cu: 'cu4', ct: 'ct8', sev: 'D', ago: 3 * DAY, type: 'Question / How-to', cat: 'licensing', product: 'Microsoft 365 licensing', reason: 'License recommendation / comparison', title: 'Difference between M365 E3 and E5 for our compliance needs', desc: 'We are evaluating whether E5 Compliance is needed for our retention requirements or if E3 plus add-ons is enough.', ag: 'ag5', status: 'Resolved', statusAfter: 2 * DAY, msgs: [[5 * HOUR, 'agent', 'ag5', 'Hello Dr. Okafor, I have put together a comparison for your scenario. In short: E3 + the Purview add-on covers your retention labels; E5 is only needed if you want automatic classification.'], [30 * HOUR, 'contact', 'ct8', 'That answers it, thank you.']] });
     mk(10002, { cu: 'cu2', ct: 'ct4', sev: 'C', ago: 6 * DAY, cat: 'power', product: 'Power Automate', reason: 'Flow failing / run errors', title: 'Approval flow for purchase orders fails with 429', desc: 'The PO approval flow fails intermittently with "429 Too Many Requests" on the Dataverse connector.', ag: 'ag3', team: 'Dynamics & Power Platform', status: 'Closed', statusAfter: 3 * DAY, msgs: [[4 * HOUR, 'agent', 'ag3', 'Hi Ingrid, the flow hits the service protection limits. I added a concurrency limit of 5 and a retry policy – please monitor for the next days.'], [2 * DAY, 'contact', 'ct4', 'No more failures since your change. You can close it.']] });
     mk(10001, { cu: 'cu3', ct: 'ct6', sev: 'B', ago: 8 * DAY, cat: 'onprem', product: 'SQL Server', reason: 'Performance / slow queries', title: 'ERP database extremely slow after index maintenance', desc: 'Since the weekend maintenance job the ERP queries take 10x longer. CPU on SQL01 is at 95%.', ag: 'ag4', team: 'On-Premises & Infrastructure', status: 'Closed', statusAfter: 6 * DAY, msgs: [[6 * HOUR, 'agent', 'ag4', 'Hello Helen, sorry for the late first reply. Statistics were not updated after the rebuild. I ran sp_updatestats and performance is back to normal.'], [7 * HOUR, 'contact', 'ct6', 'Confirmed, much better.']] });
+    // shared mailbox: oldest first, so the newest ends up on top
+    [
+      [3 * DAY, 'Newsletter Team', 'news@cloud-events-weekly.example', 'Your weekly cloud events digest', 'Top 10 sessions you should not miss this week. Unsubscribe at any time.'],
+      [20 * HOUR, 'Ingrid Solberg', 'ingrid.solberg@fjordline.example', 'Question about our last invoice and contract renewal', 'Hello,\n\nthe October invoice lists 14 consulting hours we cannot match to any ticket. Could our account manager call me? We also need to talk about the contract renewal in January.\n\nRegards\nIngrid'],
+      [6 * HOUR, 'Helen Carter', 'helen.carter@kestrel-eng.example', 'RE: [CS-10005] AD replication errors between DC01 and DC03', 'Hi Tobias,\n\nadvisory mode found 37 lingering objects on DC03, output attached. Shall I run the removal now or do you want to do it together?\n\nHelen'],
+      [3 * HOUR, 'Lukas Meier', 'l.meier@alpenblick.example', 'Quote for 40 additional Microsoft 365 Copilot licences', 'Good morning,\n\nwe would like to roll out Copilot to the dispatch team. Please send an offer for 40 additional licences including onboarding.\n\nLukas Meier, Purchasing'],
+      [70 * MIN, 'Felix Braun', 'f.braun@alpenblick.example', 'Scanner app cannot sign in since this morning', 'Hi support,\n\nthe handheld scanners in warehouse 2 show "AADSTS50076 – MFA required" when signing in to the scanning app. About 25 colleagues are affected.\n\nFelix'],
+      [12 * MIN, 'Ben Whitfield', 'b.whitfield@marigoldhealth.example', 'Teams calling: outbound calls fail with 403 at two clinics', 'Hello,\n\nsince 09:30 outbound PSTN calls from the Leeds and York clinics fail with "403 Forbidden". Inbound works. Direct Routing via our SBC. Please open a ticket, severity B.\n\nBen']
+    ].forEach(function (m) { triage(db, { from: { name: m[1], address: m[2] }, subject: m[3], body: m[4] }, now - m[0]); });
+    by(db.emails, 'EM-1001').status = 'Closed'; by(db.emails, 'EM-1001').unread = false;
+    log(by(db.emails, 'EM-1001'), 'agent', 'ag5', 'Closed – newsletter, no action', now - 2 * DAY);
     return db;
   }
 })();
