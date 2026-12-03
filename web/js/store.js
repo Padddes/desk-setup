@@ -278,6 +278,81 @@
     save(); return c;
   };
 
+  /* ---------- shared mode: sync through /api/state when the site is served with the API ----------
+   * Opened from disk (file://) or from a plain static host, the mockup stays in "local" mode (one browser).
+   * Served by Azure Static Web Apps or tools/dev-server.js, the whole data set is one JSON document
+   * behind /api/state. Writes use optimistic concurrency: every mutation is also recorded as an
+   * operation; if the server has a newer version we adopt it and replay the pending operations on top.
+   */
+  var API = 'api/state', POLL_MS = 3000;
+  var remote = { on: false, etag: null, busy: false, timer: null };
+  var pending = [], impl = {}, dirty = false, quiet = false;
+  var _save = save, _notify = notify;
+  save = function () { dirty = true; _save(); };
+  notify = function () { if (!quiet) _notify(); };
+  ['reset', 'createTicket', 'addMessage', 'updateTicket', 'markRead', 'saveContact', 'setAuthorized', 'removeContact', 'saveCustomer'].forEach(function (name) {
+    impl[name] = Desk[name];
+    Desk[name] = function () {
+      var args = Array.prototype.slice.call(arguments), copy = JSON.parse(JSON.stringify(args));
+      dirty = false;
+      var result = impl[name].apply(Desk, args);
+      if (remote.on && dirty) { pending.push({ name: name, args: copy }); flush(); }
+      return result;
+    };
+  });
+  /** 'local' (this browser only) or 'shared' (synced through the API). */
+  Desk.mode = function () { return remote.on ? 'shared' : 'local'; };
+
+  function call(method, url, body) {
+    return fetch(url, { method: method, cache: 'no-store', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
+      .then(function (r) {
+        if (r.status === 204) return { status: 204 };
+        return r.json().then(function (j) { return { status: r.status, json: j }; });
+      });
+  }
+  function adopt(state, etag) {
+    cache = state; remote.etag = etag;
+    localStorage.setItem(KEY, JSON.stringify(cache));
+  }
+  function replay() {
+    quiet = true;
+    pending.forEach(function (op) { try { impl[op.name].apply(Desk, JSON.parse(JSON.stringify(op.args))); } catch (e) { console.warn('Could not re-apply ' + op.name, e); } });
+    quiet = false;
+  }
+  function flush() {
+    if (remote.busy || !pending.length) return;
+    remote.busy = true;
+    var sent = pending.length;
+    call('PUT', API, { etag: remote.etag, state: cache }).then(function (res) {
+      remote.busy = false;
+      if (res.status === 200) { remote.etag = res.json.etag; pending.splice(0, sent); }
+      else if (res.status === 409) { adopt(res.json.state, res.json.etag); replay(); _notify(); }
+      else throw new Error('Unexpected status ' + res.status);
+      flush();
+    }).catch(function (e) { remote.busy = false; console.warn('Sync failed, retrying', e); setTimeout(flush, POLL_MS); });
+  }
+  function poll() {
+    if (remote.busy || pending.length || document.hidden) return;
+    call('GET', API + '?v=' + encodeURIComponent(remote.etag || '')).then(function (res) {
+      if (res.status !== 200 || remote.busy || pending.length) return;
+      if (res.json.state) { adopt(res.json.state, res.json.etag); _notify(); }
+    }).catch(function () { /* offline – keep showing the last known state */ });
+  }
+  function connect() {
+    if (!/^https?:$/.test(location.protocol) || !window.fetch) return;
+    call('GET', API).then(function (res) {
+      if (res.status !== 200 || !res.json || !('etag' in res.json)) return; // no API here: stay local
+      remote.on = true;
+      if (res.json.state) adopt(res.json.state, res.json.etag);
+      else { load(); pending.push({ name: 'reset', args: [] }); flush(); } // first visitor publishes the demo data
+      _notify();
+      remote.timer = setInterval(poll, POLL_MS);
+      document.addEventListener('visibilitychange', poll);
+    }).catch(function () { /* no API reachable: stay local */ });
+  }
+  connect();
+
+
   /* ---------- seed data ---------- */
   function seed() {
     var now = Date.now();

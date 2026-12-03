@@ -20,12 +20,13 @@
   #split section { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   #split section + section { border-left: 3px solid #161c2b; }
   #split .cap { background: var(--neutral-soft); padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); display: flex; }
-  #split iframe { flex: 1; border: 0; width: 100%; }
+  #split .frame { flex: 1; position: relative; overflow: hidden; min-height: 0; }
+  #split iframe { position: absolute; top: 0; left: 0; border: 0; transform-origin: 0 0; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Northwind Service Desk</h1><span class="muted small">clickable mockup · no backend · data stays in your browser</span>
+  <h1>Northwind Service Desk</h1><span class="muted small">clickable mockup</span> <span class="badge" id="mode" title="">local data</span>
   <span class="spacer"></span>
   <button class="btn sm" id="b-home">Overview</button>
   <button class="btn sm" id="b-split">Split view</button>
@@ -50,13 +51,13 @@
       <li>Sign out of the portal and sign in as <b>Chloe Tran</b> (normal contact): she can read tickets but cannot open one.</li>
       <li>In the agent workspace open <b>Customers → Marigold Health Clinics</b> and authorize Chloe – the portal unlocks immediately.</li>
     </ol>
-    <p class="muted small">The full concept, data model, SLA rules and the path to a production system are described in <a href="docs/CONCEPT.md">docs/CONCEPT.md</a>.</p>
+    <p class="muted small">The full concept, data model, SLA rules and the path to a production system are described in <code>docs/CONCEPT.md</code> in the repository; deployment to Azure is covered in <code>docs/DEPLOY.md</code>.</p>
   </div></div>
 </div>
 
 <div id="split" class="hidden">
-  <section><div class="cap">Agent workspace (our engineers)</div><iframe id="f-agent" title="Agent workspace"></iframe></section>
-  <section><div class="cap">Customer portal</div><iframe id="f-portal" title="Customer portal"></iframe></section>
+  <section><div class="cap">Agent workspace (our engineers)</div><div class="frame"><iframe id="f-agent" title="Agent workspace"></iframe></div></section>
+  <section><div class="cap">Customer portal</div><div class="frame"><iframe id="f-portal" title="Customer portal"></iframe></div></section>
 </div>
 
 <script src="js/store.js"></script>
@@ -77,6 +78,22 @@
   document.getElementById('b-reset').onclick = function () {
     if (confirm('Reset all demo data to the initial state?')) { Desk.reset(); Desk.session.set('portal', null); location.reload(); }
   };
+  // Each interface is designed for a full window; in the split view it is rendered at DESIGN_W and scaled down to fit.
+  var DESIGN_W = 1200;
+  function fit() {
+    Array.prototype.forEach.call(document.querySelectorAll('#split .frame'), function (box) {
+      var f = box.firstElementChild, k = Math.min(1, box.clientWidth / DESIGN_W);
+      f.style.width = (box.clientWidth / k) + 'px'; f.style.height = (box.clientHeight / k) + 'px'; f.style.transform = 'scale(' + k + ')';
+    });
+  }
+  window.addEventListener('resize', fit); window.addEventListener('hashchange', function () { setTimeout(fit, 0); }); setTimeout(fit, 0);
+  function mode() {
+    var shared = Desk.mode() === 'shared', el = document.getElementById('mode');
+    el.textContent = shared ? 'shared data' : 'local data';
+    el.className = 'badge ' + (shared ? 'ok' : '');
+    el.title = shared ? 'Synced through the API: everyone using this site sees the same tickets.' : 'Data is kept in this browser only.';
+  }
+  Desk.subscribe(mode); mode();
   window.addEventListener('hashchange', show); show();
 </script>
 </body>

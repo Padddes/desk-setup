@@ -66,20 +66,27 @@ The mockup is not secure and not multi-user. The table lists the main gaps. Sect
 
 | File | Role |
 |---|---|
-| `index.html` | Launcher, demo script, split view (both GUIs side by side in two iframes), "Reset demo data" |
-| `agent.html`, `js/agent.js`, `css/agent.css` | Worker GUI |
-| `portal.html`, `js/portal.js`, `css/portal.css` | Customer portal |
-| `js/store.js` | Shared data layer: data model, SLA engine, mutations, seed data |
-| `js/catalog.js` | Microsoft case-opening catalogue (categories, products, reasons) |
-| `css/base.css` | Shared design tokens and components |
+| `web/index.html` | Launcher, demo script, split view (both GUIs side by side in two iframes), "Reset demo data" |
+| `web/agent.html`, `web/js/agent.js`, `web/css/agent.css` | Worker GUI |
+| `web/portal.html`, `web/js/portal.js`, `web/css/portal.css` | Customer portal |
+| `web/js/store.js` | Shared data layer: data model, optional sync through `/api/state`, SLA engine, mutations, seed data |
+| `web/js/catalog.js` | Microsoft case-opening catalogue (categories, products, reasons) |
+| `web/css/base.css` | Shared design tokens and components |
 
 ### 2.2 How to run
 
-1. Open a terminal in the repository root and start a static server, for example `python3 -m http.server 8080`.
-2. Open `http://localhost:8080/index.html` in a current Chromium, Edge or Firefox browser.
+1. Open a terminal in the repository root and run `node tools/dev-server.js` (Node.js 18 or later, nothing to install).
+2. Open `http://localhost:8080` in a current Chrome, Edge or Firefox browser.
 3. Click **Split view**. The left frame is the agent workspace, the right frame is the customer portal.
 
-Serving over HTTP (rather than opening the files directly) keeps both frames on one origin, which is required for the `storage` event sync. There is no build step and no dependency to install.
+The mockup runs in one of two modes, shown as a badge in the launcher header:
+
+| Mode | When | What is shared |
+|---|---|---|
+| Shared data | Served together with the `/api/state` API: locally by `tools/dev-server.js`, or on Azure Static Web Apps (see `docs/DEPLOY.md`) | Every browser on every machine sees the same tickets. Clients poll every 3 seconds; concurrent writes are merged by replaying the local operations on top of the newest server state. |
+| Local data | `web/index.html` opened directly from disk, or served by a plain static host without the API | One browser only. Tabs and frames of that browser stay in sync through the `storage` event. |
+
+Who is "signed in" (the chosen agent and portal contact) is always kept per browser.
 
 Use **Reset demo data** in the header to restore the seed data. It calls `Desk.reset()`, which re-seeds the data set and writes it to `localStorage`. Timestamps in the seed data are relative to the reset time, so SLA states start from the moment of reset.
 
