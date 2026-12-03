@@ -40,7 +40,10 @@ The mockup is a static, browser-only prototype that proves the concept end to en
 - The SLA engine: two clocks per ticket, business-hour calculation, pauses on "Waiting on customer", states ok / warning / breached / met / paused.
 - Authorization: only authorized contacts can create tickets in the portal; agents can change authorization.
 - A shared mailbox whose incoming emails are tracked as EM-numbers, matched to customers and routed to queues (section 10).
-- Seed data for four customers, ten contacts, five agents and eight tickets, and a "Reset demo data" button.
+- Customer administration: customers, contacts, Microsoft Entra tenants and subscriptions, maintained by hand or loaded from CSV files (section 4).
+- Worker-side service level settings: plans, targets, coverage, business hours, warning threshold and pause statuses, with a change log (section 6.11).
+- Appearance settings (light, dark, navigation theme, accent colour, density) in both interfaces (section 11.4).
+- Seed data for four customers, ten contacts, seven agents, eight tickets, five tenants, eleven subscriptions and seven sample emails, and a "Reset demo data" button.
 
 ### 1.4 What the mockup deliberately does not do
 
@@ -52,7 +55,7 @@ The mockup is not secure and not multi-user. The table lists the main gaps. Sect
 | Authentication | "Sign in" stores a contact or agent id in `localStorage`; no password, no MFA | Microsoft Entra ID (workers), Entra External ID / B2B (customer contacts) |
 | Tenant isolation | Client decides what to show | Server-side, derived from the authenticated identity |
 | Internal notes | The UI hides them; the data layer returns them | Filtered on the server; never sent to the portal |
-| Authorization checks | Enforced for portal ticket creation in `Desk.createTicket`; not for agent-side changes | Enforced server-side for every operation |
+| Authorization checks | Enforced for portal ticket creation in `Desk.createTicket` and for service-level settings (`staff()`, agent actors only); not for other agent-side changes | Enforced server-side for every operation, including settings (administrator role, section 13.5) |
 | Notifications | Live sync between tabs only | Email with reply-by-email, Teams for severity A, optional SMS / phone bridge |
 | Email intake | Simulated in the agent GUI (`Desk.receiveEmail`) or posted to `POST /api/mail/inbound`; no real mailbox is read and no mail is sent | Microsoft Graph change notifications on the shared mailbox, or a Power Automate flow (section 10.9) |
 | Attachments | Not implemented | Blob Storage with malware scanning |
@@ -73,11 +76,15 @@ The mockup is not secure and not multi-user. The table lists the main gaps. Sect
 | `web/portal.html`, `web/js/portal.js`, `web/css/portal.css` | Customer portal |
 | `web/js/store.js` | Shared data layer: data model, optional sync through `/api/state`, SLA engine, mutations, seed data |
 | `web/js/catalog.js` | Microsoft case-opening catalogue (categories, products, reasons) |
+| `web/js/import.js` | CSV parsing, import schemas, header aliases (including Partner Center), column mapping, CSV export |
+| `web/js/theme.js` | Appearance settings: mode, navigation theme, accent colour, density |
+| `web/templates/*.csv` | Import templates for customers, contacts, tenants and subscriptions |
+| `docs/IMPORT.md` | Reference for the CSV import: columns, matching rules, Partner Center mapping |
 | `web/css/base.css` | Shared design tokens and components |
 
 ### 2.2 How to run
 
-1. Open a terminal in the repository root and run `node tools/dev-server.js` (Node.js 18 or later, nothing to install).
+1. Open a terminal in the repository root and run `node tools/dev-server.js` (Node.js 22 or later, nothing to install).
 2. Open `http://localhost:8080` in a current Chrome, Edge or Firefox browser.
 3. Click **Split view**. The left frame is the agent workspace, the right frame is the customer portal.
 
@@ -181,7 +188,7 @@ Email permissions (section 10.4). These are proposed production rules. The mocku
 ### 3.3 Enforcement
 
 - In production, every permission in the matrix is enforced on the server (section 13.5). The interface only hides what is not allowed.
-- The mockup enforces only one rule in the data layer: `Desk.createTicket` refuses a contact-created ticket when the contact is not authorized or not active. Other rules are documented here for production.
+- The mockup enforces two rules in the data layer: `Desk.createTicket` refuses a contact-created ticket when the contact is not authorized or not active, and `staff()` in `store.js` refuses service-level settings changes unless the actor is an agent (a browser-side check, see section 6.11). Other rules are documented here for production.
 - Role membership is stored with the agent (`role`, `team`) in the mockup as free text. Production uses an explicit role-to-permission mapping that is audited when changed.
 
 ---
@@ -190,7 +197,7 @@ Email permissions (section 10.4). These are proposed production rules. The mocku
 
 ### 4.1 Model
 
-- A **customer** is a company with a contract, a plan (Premium, Standard or Basic), a customer number, a Microsoft tenant domain, an account manager and free-text notes.
+- A **customer** is a company with a contract, a plan (Premium, Standard or Basic), a customer number, a country, an account manager, an active flag and free-text notes. Its Microsoft Entra tenants and subscriptions are separate records linked to it (section 4.6).
 - A **contact** is a person at a customer. A contact belongs to exactly one customer (`customerId`). A contact can be authorized or not, and can be active or inactive.
 - Seed data: four customers (Alpenblick Logistik GmbH, Premium; Fjordline Retail AS, Standard; Kestrel Engineering Ltd, Basic; Marigold Health Clinics, Premium) and ten contacts. Authorized contacts in the seed data: Markus Steiner and Petra Wagner (Alpenblick), Ingrid Solberg (Fjordline), Helen Carter (Kestrel), Dr. Amara Okafor and Ben Whitfield (Marigold). Not authorized: Felix Braun, Anders Nygaard, Owen Price, Chloe Tran.
 
@@ -236,6 +243,60 @@ Every change to a customer or contact is written to the audit log with actor, ti
 - `authorized` set to true or false, with the reason and the approving account manager.
 - Customer plan, account manager or tenant changed.
 - Contact removed: production uses soft delete. The mockup hard-deletes (`Desk.removeContact`), which leaves tickets with a dangling `contactId`. See section 9.4 and section 12 for consequences.
+
+### 4.6 Tenants and subscriptions
+
+A **tenant** is a Microsoft Entra tenant of a customer, reached through the partner relationship. A customer can have several (the seed data gives Alpenblick Logistik a production and a test tenant). A **subscription** is a Microsoft offer bought for one customer, and optionally for one of its tenants.
+
+| Record | Fields in `store.js` | Belongs to |
+|---|---|---|
+| Tenant (`db.tenants`, `Desk.saveTenant`) | `name`, `tenantId` (Entra tenant GUID), `primaryDomain`, `domains` (further verified domains), `relationship` (CSP, CSP + GDAP, Advisor / DAP, Enterprise Agreement, Direct / no relationship), `notes` | one customer (`customerId`) |
+| Subscription (`db.subscriptions`, `Desk.saveSubscription`) | `subscriptionId` (Microsoft GUID), `offerName`, `sku`, `quantity`, `status` (Active, Suspended, Expired, Deleted, Pending), `billingCycle` (Monthly, Annual, Triennial, One-time), `term`, `startDate`, `renewalDate`, `autoRenew` | one customer (`customerId`) and optionally one tenant (`tenantId`) |
+
+Rules in the mockup:
+
+- The primary and additional domains of a tenant are used for matching: an email from one of them identifies the customer when no contact matches (section 10.2).
+- An active subscription whose renewal date is within 60 days is marked "renews in N days"; one past its renewal date is marked "expired".
+- Removing a tenant clears the tenant link of its subscriptions; the subscriptions are kept.
+- A customer with tickets or emails is deactivated, not deleted (`Desk.removeCustomer`), and its contacts are deactivated with it, so the history stays intact.
+
+Production: tenants and subscriptions come from Partner Center (section 4.8 and phase 3 in section 14). The mockup has no link to Partner Center.
+
+### 4.7 Maintaining customer data in the agent workspace
+
+Customer Administration in the navigator has four lists with search, filters and counts: **Customers**, **Contacts**, **Tenants** and **Subscriptions**. Each customer record has tabs for its contacts, tickets, emails and SLA plan. Staff add and edit records in forms; contacts can be authorized, revoked and deactivated from the contact list.
+
+- Authorization is changed in the workspace with `Desk.setAuthorized`. The mockup does not record a reason or an approver; production does (section 4.3).
+- The customer's plan is chosen from the plans in the service-level settings (section 6.11).
+- Every list can be exported to CSV in the same format as the import templates (section 4.8).
+
+### 4.8 Importing and exporting CSV data
+
+**Import data** (Customer Administration, `#/import`) loads customers, contacts, tenants and subscriptions from CSV. The wizard runs in four steps:
+
+1. **Choose the kind** of record to import.
+2. **Choose a template or file.** Each kind has a template in `web/templates/` (a header row and one example row). A file is read in the browser; comma, semicolon and tab separated files are recognised.
+3. **Map the columns.** Columns are matched by header name, not by position. Every name in the reference is recognised automatically, including alternative spellings. Any other header can be assigned to a field by hand; unmapped columns are ignored.
+4. **Preview and import.** Rows that match an existing record update it, other rows create one, and rows that cannot be used are listed with the reason (for example "Customer not found"). Importing the same file twice creates no duplicates.
+
+Matching uses natural keys (`Desk.importRecords`):
+
+| Record | Matched by, in this order |
+|---|---|
+| Customer | Customer number, tenant ID, a domain of one of its tenants, then the exact company name |
+| Tenant | Tenant ID; without one, the primary domain |
+| Contact | Email address; the customer is found through the customer columns or the email domain |
+| Subscription | Subscription ID; without one, the same offer on the same customer and tenant |
+
+Recommended order when starting from nothing: **customers, then tenants, then contacts, then subscriptions**, because each later kind must find its customer. Imported contacts are not authorized unless the "Authorized contact" column says yes. Full column lists and the matching rules are in `docs/IMPORT.md`.
+
+**Partner Center.** Columns from the Partner Center customer and subscription exports, and from the invoice reconciliation file, are recognised as header aliases (for example Microsoft ID, Company name, Primary domain name, Subscription ID, Name, Quantity, Billing cycle; `docs/IMPORT.md` lists them). Contacts are not in Partner Center exports and come from the contacts template or a Microsoft 365 user export.
+
+**Caveat.** Partner Center export column names vary by report and change over time. The column-mapping step exists for this reason: a header that is named differently is assigned once by hand. Verify the mappings against a real export before relying on an import.
+
+**Export.** Each list can be exported as CSV in the template's format. The export can be edited in a spreadsheet and imported again.
+
+Limits of the mockup: the import writes to the browser's demo data with no approval step and no undo other than Reset demo data; files must be UTF-8 text (Excel workbooks must be saved as CSV first). Production imports directly from the Partner Center API on a schedule and keeps the file import for corrections (phase 3, section 14).
 
 ---
 
@@ -289,7 +350,7 @@ The mockup allows any user to change severity; production enforces the table abo
 
 ### 6.1 Plans and coverage
 
-Each customer has a plan: Premium, Standard or Basic (`customer.plan`). If a customer has no plan, the mockup silently uses Standard (`Desk.slaTargets`). Production must refuse to create tickets for customers without a plan (section 15, Q4).
+Each customer has a plan: Premium, Standard or Basic (`customer.plan`). If a customer has no plan, the mockup uses the default plan from the settings (`db.settings.defaultPlan`, Standard when delivered; `Desk.slaTargets`). Production must refuse to create tickets for customers without a plan (section 15, Q4).
 
 | Plan | Severity A coverage | Severity B coverage | Severity C coverage | Severity D coverage |
 |---|---|---|---|---|
@@ -301,7 +362,7 @@ Coverage `24x7` means wall-clock time. Coverage `business` means only Monday to 
 
 ### 6.2 Targets by plan
 
-Targets come from `Desk.SLA_PLANS`. Minutes are converted to readable durations. For business coverage, one **business day is 10 business hours** (Mon to Fri, 08:00 to 18:00). "bh" means business hours.
+Targets come from the plan settings (`db.settings.plans`, read as `Desk.SLA_PLANS`). The tables below are the delivered values; staff can change them (section 6.11). Minutes are converted to readable durations. For business coverage, one **business day is 10 business hours** (Mon to Fri, 08:00 to 18:00). "bh" means business hours.
 
 **Premium**
 
@@ -334,7 +395,7 @@ Reading the tables: a Standard customer's severity B ticket must have a first pu
 
 ### 6.3 Business hours calculation
 
-- The clock runs only Monday to Friday, 08:00 to 18:00 in the service calendar time zone (`Desk.BUSINESS`: `startHour 8`, `endHour 18`, days 1 to 5).
+- The clock runs only on the business days, 08:00 to 18:00 in the service calendar time zone (`Desk.BUSINESS`: `startHour 8`, `endHour 18`, days 1 to 5 when delivered; the hours and days are editable, section 6.11).
 - Elapsed time is `Desk.elapsed(from, to, coverage)`: for `24x7` it is the difference of the timestamps; for `business` it sums the overlap with each business window.
 - The due time is `Desk.addTime(from, target, coverage)`: starting from the creation time, the target is consumed across business windows.
 
@@ -375,7 +436,7 @@ Production rules to add:
 
 ### 6.6 The pause rule
 
-- **Waiting on customer pauses the resolution clock.** Entering this status opens a pause; leaving it closes the pause. Only the status in `Desk.PAUSE_STATUSES` pauses the clock.
+- **Waiting on customer pauses the resolution clock.** Entering this status opens a pause; leaving it closes the pause. Only the status in `Desk.PAUSE_STATUSES` pauses the clock. Waiting on customer is the delivered value; staff can choose other statuses, but never New, Resolved or Closed (section 6.11).
 - **Waiting on Microsoft does not pause the resolution clock.** This is the mockup's rule. It is a commercial decision: the partner remains accountable for the Microsoft case. The alternative is open question Q7.
 - The response clock is never paused.
 - A customer reply on a ticket in Waiting on customer closes the pause and moves the ticket to Open automatically (section 7.3).
@@ -390,7 +451,7 @@ Production rules to add:
 | met | Clock stopped within target | Stopped (first reply or resolved) and used less than or equal to target |
 | breached | Target exceeded | Stopped with used above target, or still running with used above target (checked before paused) |
 | paused | Clock is stopped by a pause and not yet over target | Running, a pause is open |
-| warning | 75% or more of the target used | Running, not paused, `used / target` at least `Desk.WARN_AT` (0.75) |
+| warning | 75% or more of the target used | Running, not paused, `used / target` at least `Desk.WARN_AT` (0.75 when delivered; the threshold can be set between 50% and 95%, section 6.11) |
 | ok | Running and under 75% | All other running cases |
 
 For list views the mockup shows the worse of the two clocks, in this order: breached, warning, ok, paused, met (`Desk.slaWorst`).
@@ -419,6 +480,26 @@ For list views the mockup shows the worse of the two clocks, in this order: brea
 | Two or more breaches in the same week on one customer | Account manager and service manager | Email | Service review with the customer |
 
 The chain is a production rule. The mockup shows warning and breached states on the timers but sends no notifications.
+
+### 6.11 Worker-side service level settings
+
+Staff maintain the service levels under **System Settings > Service levels** in the agent workspace, and review them under **System Settings > Change log**. The settings are stored in the shared data set (`db.settings`), so every worker sees the same values. The customer portal only reads them.
+
+| Setting | What staff can change | Rule in the mockup |
+|---|---|---|
+| Plans | Add, rename and delete plans. Per plan and severity: response target, resolution target and coverage (24x7 or business) | At least one plan must remain. A plan in use can be deleted only when its customers are moved to another plan. Renaming moves the customers along. Both targets must be above zero and the resolution target cannot be shorter than the response target |
+| Default plan | The plan used for a customer without one | Must be an existing plan |
+| Severities | Name and description of A to D | A name is required. The codes stay fixed |
+| Business hours | Start hour, end hour and the business days | The end hour must be after the start hour; at least one day |
+| Warning threshold | The share of a target used before the clock shows "At risk" | Between 50% and 95% |
+| Pause statuses | The statuses that stop the resolution clock | New, Resolved and Closed cannot pause the clock |
+| Reset | Back to the delivered values | Customers on a plan that no longer exists move to the default plan |
+
+Every change writes one entry to the change log (`db.settingsLog`): the time, the person and the text, for example "Changed warning threshold" or 'Plan "Standard" renamed to "Core"'. The log keeps the latest 200 entries.
+
+Customers see the result read-only in the portal's SLA page: their own plan's coverage and targets (section 11.2).
+
+**Enforcement.** In the mockup the check is in the browser only. `staff()` in `store.js` requires an agent actor, so the portal cannot call the settings functions, but anyone who runs the browser code can. The permission matrix (section 3.2) gives this to the administrator role. Production limits the changes to the service desk admin role, enforces it on the server and writes each change to the audit log (section 13.5).
 
 ---
 
@@ -585,7 +666,7 @@ Production adds per-user read state so that two agents see the same ticket corre
 
 ### 9.3 Live notifications
 
-- **Mockup**: the `storage` event on the shared key `desk.db.v1` notifies all open windows of the same origin. `Desk.subscribe` lets each GUI re-render when data changes. The agent workspace shows a notification (toast) when the portal creates a ticket or posts a message.
+- **Mockup**: the `storage` event on the shared key `desk.db.v2` notifies all open windows of the same origin. `Desk.subscribe` lets each GUI re-render when data changes. The agent workspace shows a notification (toast) when the portal creates a ticket or posts a message.
 - **Production**: the API pushes events over a real-time channel (Azure Web PubSub or Azure SignalR Service, section 13). Events are per tenant and per user, and clients reconnect and fetch missed events by sequence number.
 
 ### 9.4 History and audit events
@@ -665,10 +746,10 @@ Rules, as implemented in `triage()` in `store.js`:
 | Step | Rule | Result |
 |---|---|---|
 | Sender matching | Exact match of the sender address with a contact's address (case-insensitive) | Customer and contact are set; `authorized` is the contact's flag |
-| Sender matching | No contact, but the sender domain equals a customer's `tenant` domain | Customer is set, `contactId` stays empty, `authorized = null` |
+| Sender matching | No contact, but the sender domain is the primary or an additional domain of one of the customer's tenants | Customer is set, `contactId` stays empty, `authorized = null` |
 | Sender matching | Neither | Unknown sender, `authorized = null` |
 | Ticket reference | Pattern `CS-` followed by four or more digits, found in subject or body. The mockup checks both; the first match is used | `mentionsTicketId` is set when the ticket exists |
-| Auto-link | A known contact (exact match), the ticket's customer equals the contact's customer, and the ticket is not Closed | Email is appended to the ticket conversation as a message, status `Linked`, the email history says "Automatically linked" |
+| Auto-link | All four must hold: the sender is a known contact (exact address match); the ticket's customer equals the contact's customer; the ticket is not Closed; and the contact is either authorized or the ticket's original requester (`contactId`) | Email is appended to the ticket conversation as a message, status `Linked`, the email history says "Automatically linked" |
 | Re-open | Auto-link to a ticket in `Waiting on customer` or `Resolved` | Ticket status becomes `Open` (the customer answered) |
 | Queue | Everything else | Queue `Service Desk`, `suggestedQueue` from the keyword table (10.6) |
 
