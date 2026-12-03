@@ -43,7 +43,7 @@ a { color: var(--brand); text-decoration: none; } a:hover { text-decoration: und
 
 /* forms */
 label.field { display: flex; flex-direction: column; gap: 3px; font: 400 13px/1.3 var(--font); color: var(--muted); }
-input[type=text], input[type=email], input[type=search], input[type=tel], select, textarea {
+input[type=text], input[type=email], input[type=search], input[type=tel], input[type=number], input[type=date], select, textarea {
   width: 100%; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--field); color: var(--text); font: 400 14px/1.4 var(--font); }
 input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
 .btn:focus-visible, a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
@@ -65,7 +65,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-variant-numeric: tabula
 .badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 10px; font: 600 12px/1.5 var(--font); background: var(--neutral-soft); color: var(--muted); white-space: nowrap; }
 .badge.ok { background: var(--ok-soft); color: var(--ok); } .badge.warn { background: var(--warn-soft); color: var(--warn); }
 .badge.bad { background: var(--bad-soft); color: var(--bad); } .badge.info { background: var(--info-soft); color: var(--brand-dark); }
-.badge.brand { background: var(--chrome); color: #fff; }
+.badge.brand { display: inline-flex; flex: none; order: 0; gap: 4px; min-width: auto; background: var(--chrome); color: #fff; text-decoration: none; }
 .sev { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; color: #fff; font: 700 12px/1 var(--font); flex: none; }
 .sev.A { background: var(--sev-a); } .sev.B { background: var(--sev-b); } .sev.C { background: var(--sev-c); color: #1d2a33; } .sev.D { background: var(--sev-d); }
 .count { display: inline-flex; min-width: 18px; height: 18px; padding: 0 5px; align-items: center; justify-content: center; border-radius: 9px; background: var(--bad); color: #fff; font: 700 11px/1 var(--font); }

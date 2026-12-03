@@ -808,7 +808,7 @@
       ? '<span class="ro">' + E(contact.name) + (contact.role ? ' <span class="muted">· ' + E(contact.role) + '</span>' : '') + '</span> ' + authBadge(!!contact.authorized)
       : ro('–');
     var left = fRow('Number', ro(t.id, 'mono')) +
-      fRow('Customer', cust ? ref('#/customer/' + cust.id, cust.name) + ' ' + planBadge(cust.plan) + custInfo(cust) : ro('–')) +
+      fRow('Customer', cust ? '<div>' + ref('#/customer/' + cust.id, cust.name) + ' ' + planBadge(cust.plan) + '</div>' + custInfo(cust) : ro('–')) +
       fRow('Requested by', reqBy) +
       fRow('Case type', propSelect('caseType', Desk.CASE_TYPES.map(function (x) { return [x, x]; }), t.caseType, t)) +
       fRow('Category', propSelect('categoryId', pairsCat, t.categoryId, t)) +

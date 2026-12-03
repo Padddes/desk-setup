@@ -107,6 +107,6 @@
   // Any element with data-appearance opens the panel.
   document.addEventListener('click', function (e) { var b = e.target.closest && e.target.closest('[data-appearance]'); if (b) { e.preventDefault(); open(); } });
 
-  Desk.theme = { get: read, set: function (t) { save(t); }, open: open, CHROMES: CHROMES, ACCENTS: ACCENTS };
+  Desk.theme = { get: read, set: function (t) { var cur = read(), k; for (k in t) cur[k] = t[k]; save(cur); }, open: open, CHROMES: CHROMES, ACCENTS: ACCENTS };
   apply(read());
 })();
